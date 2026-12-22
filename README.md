@@ -65,13 +65,16 @@ Push a version tag (e.g. `git tag v0.1.0 && git push --tags`) to build release a
 | `Ctrl+.` | Stop Playback |
 | `Ctrl+O` | Open File |
 | `Ctrl+Shift+O` | Open Folder |
-| `Ctrl+P` | Quick Open |
+| `Ctrl+P` | Command Palette |
+| `Ctrl+Shift+P` | Quick Open |
 | `Ctrl+S` | Save File |
 | `Ctrl+N` | New Tab |
+| `Ctrl+Z` | Undo |
+| `Ctrl+Shift+Z` | Redo |
+| `Ctrl+/` | Toggle Comment |
 | `Ctrl+,` | Open Settings |
 | `Ctrl+B` | Toggle Explorer |
 | `Ctrl+J` | Toggle Console |
-| `Ctrl+K` / `Ctrl+Shift+P` | Command Palette |
 
 ## License
 

@@ -670,6 +670,9 @@ impl eframe::App for StrudelApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.process_dialog_results();
 
+        // Work around egui 0.29 TextEdit matching Ctrl+Z before Ctrl+Shift+Z so Ctrl+Shift+Z triggers redo.
+        ctx.input_mut(|i| rewrite_ctrl_shift_z_events(&mut i.events));
+
         // Global shortcuts
         let eval_pressed = ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::Enter));
         let stop_pressed = ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::Period));
@@ -678,16 +681,11 @@ impl eframe::App for StrudelApp {
             ctx.input(|i| i.modifiers.ctrl && !i.modifiers.shift && i.key_pressed(egui::Key::O));
         let open_folder_pressed =
             ctx.input(|i| i.modifiers.ctrl && i.modifiers.shift && i.key_pressed(egui::Key::O));
-        let quick_open_pressed =
-            ctx.input(|i| i.modifiers.ctrl && !i.modifiers.shift && i.key_pressed(egui::Key::P));
+        let (palette_pressed, quick_open_pressed) = read_palette_shortcuts(ctx);
         let save_pressed = ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::S));
         let sidebar_pressed = ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::B));
         let console_pressed = ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::J));
         let settings_pressed = ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::Comma));
-        let palette_pressed = ctx.input(|i| {
-            (i.modifiers.ctrl && i.modifiers.shift && i.key_pressed(egui::Key::P))
-                || (i.modifiers.ctrl && i.key_pressed(egui::Key::K))
-        });
         let close_tab_pressed =
             ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::W));
         let prev_tab_pressed = ctx.input_mut(|i| {
@@ -918,7 +916,7 @@ impl eframe::App for StrudelApp {
                     ui.painter().text(
                         pill_rect.center(),
                         egui::Align2::CENTER_CENTER,
-                        format!("{}  (Ctrl+K)", pill_label),
+                        format!("{}  (Ctrl+P)", pill_label),
                         FontId::proportional(11.5),
                         t.text_muted,
                     );
@@ -1599,7 +1597,7 @@ impl eframe::App for StrudelApp {
                                     (0u8, "Open File...", "Ctrl+O"),
                                     (1u8, "Open Folder...", "Ctrl+Shift+O"),
                                     (2u8, "New File", "Ctrl+N"),
-                                    (3u8, "Command Palette", "Ctrl+K"),
+                                    (3u8, "Command Palette", "Ctrl+P"),
                                 ] {
                                     let resp = egui::Frame::none()
                                         .fill(Color32::TRANSPARENT)
@@ -1772,17 +1770,20 @@ impl eframe::App for StrudelApp {
                                         ("Ctrl+.", "Stop Playback"),
                                         ("Ctrl+O", "Open File"),
                                         ("Ctrl+Shift+O", "Open Folder"),
-                                        ("Ctrl+P", "Quick Open"),
+                                        ("Ctrl+P", "Command Palette"),
+                                        ("Ctrl+Shift+P", "Quick Open"),
                                         ("Ctrl+S", "Save File"),
                                         ("Ctrl+N", "New Tab"),
                                         ("Ctrl+W", "Close Tab"),
                                         ("Ctrl+Tab", "Next Tab"),
                                         ("Ctrl+Shift+Tab", "Previous Tab"),
+                                        ("Ctrl+Z", "Undo"),
+                                        ("Ctrl+Shift+Z", "Redo"),
+                                        ("Ctrl+/", "Toggle Comment"),
                                         ("Alt / Alt+F..S", "Menu Navigation"),
                                         ("Ctrl+,", "Open Settings"),
                                         ("Ctrl+B", "Toggle Explorer"),
                                         ("Ctrl+J", "Toggle Console"),
-                                        ("Ctrl+K / Ctrl+Shift+P", "Command Palette"),
                                     ] {
                                         ui.horizontal(|ui| {
                                             ui.label(
@@ -1841,8 +1842,19 @@ impl eframe::App for StrudelApp {
                                         if let TabKind::Editor { code, .. } =
                                             &mut self.tabs[self.active_tab].kind
                                         {
+                                            let editor_id =
+                                                ui.make_persistent_id("strudel_code_editor");
+                                            if !self.palette_open {
+                                                handle_toggle_comment_shortcut(
+                                                    ui,
+                                                    editor_id,
+                                                    code,
+                                                );
+                                            }
+
                                             let avail = ui.available_size();
                                             let output = egui::TextEdit::multiline(code)
+                                                .id(editor_id)
                                                 .font(FontId::new(font_size, FontFamily::Monospace))
                                                 .frame(false)
                                                 .code_editor()
@@ -2875,4 +2887,445 @@ fn main() -> eframe::Result<()> {
         options,
         Box::new(|cc| Ok(Box::new(StrudelApp::new(cc)))),
     )
+}
+
+/// Reads palette shortcuts, returning `(command_palette_pressed, quick_open_pressed)`.
+fn read_palette_shortcuts(ctx: &egui::Context) -> (bool, bool) {
+    let quick_open = ctx.input_mut(|i| {
+        i.consume_key(egui::Modifiers::CTRL | egui::Modifiers::SHIFT, egui::Key::P)
+    });
+    let palette = ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::P));
+    (palette, quick_open)
+}
+
+/// Applies `Ctrl+/` line-comment toggling to a focused `TextEdit` and records an undo/redo step.
+fn handle_toggle_comment_shortcut(ui: &egui::Ui, editor_id: egui::Id, code: &mut String) {
+    if !ui.memory(|m| m.has_focus(editor_id))
+        || !ui
+            .ctx()
+            .input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::Slash))
+    {
+        return;
+    }
+    let mut state = egui::TextEdit::load_state(ui.ctx(), editor_id).unwrap_or_default();
+    let old_range = state.cursor.char_range().unwrap_or_default();
+    let old_code = code.clone();
+    let new_range = toggle_line_comments(code, old_range);
+    if *code != old_code {
+        let now = ui.ctx().input(|i| i.time);
+        let mut undoer = state.undoer();
+        undoer.add_undo(&(old_range, old_code));
+        let new_state = (new_range, code.clone());
+        undoer.feed_state(now, &new_state);
+        undoer.add_undo(&new_state);
+        state.set_undoer(undoer);
+    }
+    state.cursor.set_char_range(Some(new_range));
+    state.store(ui.ctx(), editor_id);
+}
+
+/// Rewrites `Ctrl+Shift+Z` key presses to `Ctrl+Y` so `egui::TextEdit` performs redo instead of undo.
+fn rewrite_ctrl_shift_z_events(events: &mut [egui::Event]) {
+    for ev in events {
+        if let egui::Event::Key {
+            key,
+            pressed: true,
+            modifiers,
+            ..
+        } = ev
+        {
+            if *key == egui::Key::Z
+                && (modifiers.ctrl || modifiers.command)
+                && modifiers.shift
+                && !modifiers.alt
+            {
+                *key = egui::Key::Y;
+                modifiers.shift = false;
+                modifiers.command = true;
+            }
+        }
+    }
+}
+
+fn char_to_byte_idx(s: &str, char_idx: usize) -> usize {
+    s.char_indices()
+        .nth(char_idx)
+        .map(|(b, _)| b)
+        .unwrap_or(s.len())
+}
+
+fn char_pos_to_line_col(lines: &[&str], char_idx: usize) -> (usize, usize) {
+    let mut offset = 0usize;
+    for (i, line) in lines.iter().enumerate() {
+        let line_chars = line.chars().count();
+        if char_idx <= offset + line_chars {
+            return (i, char_idx - offset);
+        }
+        offset += line_chars + 1;
+    }
+    let last = lines.len().saturating_sub(1);
+    (last, lines.get(last).map(|l| l.chars().count()).unwrap_or(0))
+}
+
+fn line_col_to_char_pos(lines: &[String], line_idx: usize, col_chars: usize) -> usize {
+    let mut offset = 0usize;
+    for (i, line) in lines.iter().enumerate() {
+        let line_chars = line.chars().count();
+        if i == line_idx {
+            return offset + col_chars.min(line_chars);
+        }
+        offset += line_chars + 1;
+    }
+    offset
+}
+
+/// Toggles `//` line comments across the lines covered by `range`, returning the adjusted cursor range.
+fn toggle_line_comments(
+    code: &mut String,
+    range: egui::text::CCursorRange,
+) -> egui::text::CCursorRange {
+    let raw_lines: Vec<&str> = code.split('\n').collect();
+    let total_chars = code.chars().count();
+    let p_idx = range.primary.index.min(total_chars);
+    let s_idx = range.secondary.index.min(total_chars);
+
+    let (p_line, p_col) = char_pos_to_line_col(&raw_lines, p_idx);
+    let (s_line, s_col) = char_pos_to_line_col(&raw_lines, s_idx);
+
+    let (min_idx, max_idx) = if p_idx <= s_idx {
+        (p_idx, s_idx)
+    } else {
+        (s_idx, p_idx)
+    };
+    let (start_line, _) = char_pos_to_line_col(&raw_lines, min_idx);
+    let (mut end_line, end_col) = char_pos_to_line_col(&raw_lines, max_idx);
+    if max_idx > min_idx && end_col == 0 && end_line > start_line {
+        end_line -= 1;
+    }
+
+    fn line_body(line: &str) -> &str {
+        line.strip_suffix('\r').unwrap_or(line)
+    }
+    let has_non_blank = (start_line..=end_line).any(|i| !line_body(raw_lines[i]).trim().is_empty());
+    let should_uncomment = has_non_blank
+        && (start_line..=end_line)
+            .filter(|&i| !line_body(raw_lines[i]).trim().is_empty())
+            .all(|i| line_body(raw_lines[i]).trim_start().starts_with("//"));
+
+    let min_indent_chars = if !should_uncomment && has_non_blank {
+        (start_line..=end_line)
+            .filter(|&i| !line_body(raw_lines[i]).trim().is_empty())
+            .map(|i| {
+                line_body(raw_lines[i])
+                    .chars()
+                    .take_while(|c| c.is_whitespace())
+                    .count()
+            })
+            .min()
+            .unwrap_or(0)
+    } else {
+        0
+    };
+
+    let mut new_lines: Vec<String> = Vec::with_capacity(raw_lines.len());
+    let mut line_edits: Vec<(usize, isize)> = vec![(0, 0); raw_lines.len()];
+
+    for (i, &raw) in raw_lines.iter().enumerate() {
+        if i < start_line || i > end_line {
+            new_lines.push(raw.to_string());
+            continue;
+        }
+        let body = line_body(raw);
+        let cr = if raw.ends_with('\r') { "\r" } else { "" };
+
+        if should_uncomment {
+            if body.trim().is_empty() {
+                new_lines.push(raw.to_string());
+                continue;
+            }
+            let ws_bytes = body.len() - body.trim_start().len();
+            let ws_chars = body[..ws_bytes].chars().count();
+            let after_ws = &body[ws_bytes..];
+            let remove_bytes = if after_ws.starts_with("// ") {
+                3
+            } else if after_ws.starts_with("//") {
+                2
+            } else {
+                0
+            };
+            new_lines.push(format!(
+                "{}{}{}",
+                &body[..ws_bytes],
+                &after_ws[remove_bytes..],
+                cr
+            ));
+            line_edits[i] = (ws_chars, -(remove_bytes as isize));
+        } else if has_non_blank && body.trim().is_empty() {
+            new_lines.push(raw.to_string());
+        } else {
+            let insert_col = if has_non_blank {
+                min_indent_chars
+            } else {
+                body.chars().count()
+            };
+            let insert_byte = char_to_byte_idx(body, insert_col);
+            new_lines.push(format!(
+                "{}// {}{}",
+                &body[..insert_byte],
+                &body[insert_byte..],
+                cr
+            ));
+            line_edits[i] = (insert_col, 3);
+        }
+    }
+
+    let adjust_col = |line_idx: usize, col: usize| -> usize {
+        let (edit_col, delta) = line_edits[line_idx];
+        let adjusted = if delta > 0 {
+            if col >= edit_col {
+                col + delta as usize
+            } else {
+                col
+            }
+        } else if delta < 0 {
+            let removed = (-delta) as usize;
+            if col <= edit_col {
+                col
+            } else {
+                col.saturating_sub(removed).max(edit_col)
+            }
+        } else {
+            col
+        };
+        let max_col = line_body(&new_lines[line_idx]).chars().count();
+        adjusted.min(max_col)
+    };
+
+    let new_p_col = adjust_col(p_line, p_col);
+    let new_s_col = adjust_col(s_line, s_col);
+
+    *code = new_lines.join("\n");
+
+    let new_p_idx = line_col_to_char_pos(&new_lines, p_line, new_p_col);
+    let new_s_idx = line_col_to_char_pos(&new_lines, s_line, new_s_col);
+
+    egui::text::CCursorRange {
+        primary: egui::text::CCursor {
+            index: new_p_idx,
+            prefer_next_row: range.primary.prefer_next_row,
+        },
+        secondary: egui::text::CCursor {
+            index: new_s_idx,
+            prefer_next_row: range.secondary.prefer_next_row,
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui::text::{CCursor, CCursorRange};
+
+    #[test]
+    fn toggle_comments_single_line_round_trip() {
+        let mut code = "  s(\"bd sd\")\nnote(\"c4\")".to_string();
+        let range = CCursorRange::one(CCursor::new(5));
+        let range = toggle_line_comments(&mut code, range);
+        assert_eq!(code, "  // s(\"bd sd\")\nnote(\"c4\")");
+        assert_eq!(range.primary.index, 8);
+
+        let range = toggle_line_comments(&mut code, range);
+        assert_eq!(code, "  s(\"bd sd\")\nnote(\"c4\")");
+        assert_eq!(range.primary.index, 5);
+    }
+
+    #[test]
+    fn toggle_comments_multiline_with_blank_line_and_trailing_newline_selection() {
+        let mut code = "stack(\n  s(\"bd\"),\n\n    note(\"c4\")\n)\n".to_string();
+        // Select from start of line 1 ("  s(\"bd\"),") down to start of line 4 (")")
+        let start = "stack(\n".chars().count();
+        let end = "stack(\n  s(\"bd\"),\n\n    note(\"c4\")\n".chars().count();
+        let range = CCursorRange::two(CCursor::new(start), CCursor::new(end));
+
+        let range = toggle_line_comments(&mut code, range);
+        assert_eq!(
+            code,
+            "stack(\n  // s(\"bd\"),\n\n  //   note(\"c4\")\n)\n"
+        );
+        // Selection starts at col 0 of line 1 (before the 2-space indent), so it stays at `start`.
+        assert_eq!(range.secondary.index, start);
+
+        let range = toggle_line_comments(&mut code, range);
+        assert_eq!(code, "stack(\n  s(\"bd\"),\n\n    note(\"c4\")\n)\n");
+        assert_eq!(range.secondary.index, start);
+        assert_eq!(range.primary.index, end);
+    }
+
+    #[test]
+    fn toggle_comments_uncomments_without_space_and_empty_line() {
+        let mut code = "//s(\"bd\")".to_string();
+        let range = CCursorRange::one(CCursor::new(4));
+        let range = toggle_line_comments(&mut code, range);
+        assert_eq!(code, "s(\"bd\")");
+        assert_eq!(range.primary.index, 2);
+
+        let mut empty = String::new();
+        let empty_range = toggle_line_comments(&mut empty, CCursorRange::one(CCursor::new(0)));
+        assert_eq!(empty, "// ");
+        assert_eq!(empty_range.primary.index, 3);
+    }
+
+    #[test]
+    fn ctrl_shift_z_rewrites_to_redo_in_text_edit() {
+        let ctx = egui::Context::default();
+        let editor_id = egui::Id::new("test_editor");
+        let mut code = "one".to_string();
+
+        let run_frame = |ctx: &egui::Context, code: &mut String, events: Vec<egui::Event>, time: f64| {
+            let mut input = egui::RawInput {
+                time: Some(time),
+                events,
+                ..Default::default()
+            };
+            input.modifiers = input
+                .events
+                .iter()
+                .find_map(|e| match e {
+                    egui::Event::Key { modifiers, .. } => Some(*modifiers),
+                    _ => None,
+                })
+                .unwrap_or_default();
+            let _ = ctx.run(input, |ctx| {
+                ctx.input_mut(|i| rewrite_ctrl_shift_z_events(&mut i.events));
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let resp = egui::TextEdit::multiline(code).id(editor_id).show(ui).response;
+                    resp.request_focus();
+                });
+            });
+        };
+
+        // Frame 1: focus & seed undoer with "one"
+        run_frame(&ctx, &mut code, vec![], 0.0);
+        // Frame 2: type "!" after stable_time so undoer records both
+        run_frame(&ctx, &mut code, vec![egui::Event::Text("!".into())], 2.0);
+        assert_eq!(code, "one!");
+        // Frame 3: wait > stable_time so "one!" stabilizes
+        run_frame(&ctx, &mut code, vec![], 4.0);
+        // Frame 4: Ctrl+Z -> undo back to "one"
+        let ctrl_z = egui::Event::Key {
+            key: egui::Key::Z,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::CTRL | egui::Modifiers::COMMAND,
+        };
+        run_frame(&ctx, &mut code, vec![ctrl_z], 4.5);
+        assert_eq!(code, "one");
+        // Frame 5: Ctrl+Shift+Z -> redo back to "one!"
+        let ctrl_shift_z = egui::Event::Key {
+            key: egui::Key::Z,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::CTRL | egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+        };
+        run_frame(&ctx, &mut code, vec![ctrl_shift_z], 5.0);
+        assert_eq!(code, "one!");
+    }
+
+    #[test]
+    fn ctrl_slash_integrates_with_undo_and_redo() {
+        let ctx = egui::Context::default();
+        let editor_id = egui::Id::new("test_comment_editor");
+        let mut code = "s(\"bd\")".to_string();
+
+        let run_frame = |ctx: &egui::Context, code: &mut String, events: Vec<egui::Event>, time: f64| {
+            let mut input = egui::RawInput {
+                time: Some(time),
+                events,
+                ..Default::default()
+            };
+            input.modifiers = input
+                .events
+                .iter()
+                .find_map(|e| match e {
+                    egui::Event::Key { modifiers, .. } => Some(*modifiers),
+                    _ => None,
+                })
+                .unwrap_or_default();
+            let _ = ctx.run(input, |ctx| {
+                ctx.input_mut(|i| rewrite_ctrl_shift_z_events(&mut i.events));
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    handle_toggle_comment_shortcut(ui, editor_id, code);
+                    let resp = egui::TextEdit::multiline(code).id(editor_id).show(ui).response;
+                    resp.request_focus();
+                });
+            });
+        };
+
+        // Focus & seed
+        run_frame(&ctx, &mut code, vec![], 0.0);
+        // Ctrl+/ comments
+        let ctrl_slash = egui::Event::Key {
+            key: egui::Key::Slash,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::CTRL | egui::Modifiers::COMMAND,
+        };
+        run_frame(&ctx, &mut code, vec![ctrl_slash], 0.5);
+        assert_eq!(code, "// s(\"bd\")");
+
+        // Ctrl+Z undoes
+        let ctrl_z = egui::Event::Key {
+            key: egui::Key::Z,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::CTRL | egui::Modifiers::COMMAND,
+        };
+        run_frame(&ctx, &mut code, vec![ctrl_z], 1.0);
+        assert_eq!(code, "s(\"bd\")");
+
+        // Ctrl+Shift+Z redoes
+        let ctrl_shift_z = egui::Event::Key {
+            key: egui::Key::Z,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::CTRL | egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+        };
+        run_frame(&ctx, &mut code, vec![ctrl_shift_z], 1.5);
+        assert_eq!(code, "// s(\"bd\")");
+    }
+
+    #[test]
+    fn palette_shortcut_is_ctrl_p_and_not_ctrl_k() {
+        let ctx = egui::Context::default();
+        let press = |key: egui::Key, modifiers: egui::Modifiers| -> (bool, bool) {
+            let mut result = (false, false);
+            let input = egui::RawInput {
+                modifiers,
+                events: vec![egui::Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers,
+                }],
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| {
+                result = read_palette_shortcuts(ctx);
+            });
+            result
+        };
+
+        assert_eq!(press(egui::Key::P, egui::Modifiers::CTRL), (true, false));
+        assert_eq!(
+            press(egui::Key::P, egui::Modifiers::CTRL | egui::Modifiers::SHIFT),
+            (false, true)
+        );
+        assert_eq!(press(egui::Key::K, egui::Modifiers::CTRL), (false, false));
+    }
 }
