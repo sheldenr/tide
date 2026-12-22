@@ -115,6 +115,55 @@ struct ConsoleEntry {
     text: String,
 }
 
+#[derive(Clone, Copy)]
+enum MenuAction {
+    OpenFile,
+    OpenFolder,
+    ToggleExplorer,
+    ToggleConsole,
+    OpenSettings,
+}
+
+struct MenuItemDef {
+    label: &'static str,
+    mnemonic_idx: usize,
+    key: egui::Key,
+    action: MenuAction,
+}
+
+const MENU_ITEMS: &[MenuItemDef] = &[
+    MenuItemDef {
+        label: "File",
+        mnemonic_idx: 0,
+        key: egui::Key::F,
+        action: MenuAction::OpenFile,
+    },
+    MenuItemDef {
+        label: "Folder",
+        mnemonic_idx: 1,
+        key: egui::Key::O,
+        action: MenuAction::OpenFolder,
+    },
+    MenuItemDef {
+        label: "Explorer",
+        mnemonic_idx: 0,
+        key: egui::Key::E,
+        action: MenuAction::ToggleExplorer,
+    },
+    MenuItemDef {
+        label: "Console",
+        mnemonic_idx: 0,
+        key: egui::Key::C,
+        action: MenuAction::ToggleConsole,
+    },
+    MenuItemDef {
+        label: "Settings",
+        mnemonic_idx: 0,
+        key: egui::Key::S,
+        action: MenuAction::OpenSettings,
+    },
+];
+
 struct StrudelApp {
     audio: AudioEngine,
     logo_tex: egui::TextureHandle,
@@ -131,6 +180,9 @@ struct StrudelApp {
     palette_query: String,
     palette_selected: usize,
     palette_focus_pending: bool,
+    menu_nav_active: Option<usize>,
+    alt_down_last_frame: bool,
+    alt_used_with_other: bool,
     workspace_dir: Option<PathBuf>,
     workspace_tree: Vec<WorkspaceNode>,
     workspace_files: Vec<PathBuf>,
@@ -144,49 +196,12 @@ struct StrudelApp {
 impl StrudelApp {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
         let settings = Settings::default();
+        configure_fonts(&cc.egui_ctx);
         apply_theme(&cc.egui_ctx, &THEMES[settings.theme_idx]);
         let logo_tex = logo::load_logo_texture(&cc.egui_ctx);
         let (dialog_tx, dialog_rx) = mpsc::channel();
 
-        let tabs = vec![
-            Tab::editor(
-                "scratch.strudel",
-                r#"// Press Ctrl+Enter to evaluate, Ctrl+. to stop
-setcps(0.5)
-
-stack(
-  s("bd [hh hh] sd [hh bd]").gain(0.9),
-  note("c2 ~ eb2 g2").s("saw").lpf(900).gain(0.45),
-  note("<c4 eb4 g4 bb4>").s("fm").decay(0.25).gain(0.35)
-)"#,
-                None,
-            ),
-            Tab::editor(
-                "drums.strudel",
-                r#"// Classic 4-on-the-floor + syncopated hats
-setcps(0.55)
-
-stack(
-  s("bd*4").gain(0.95),
-  s("~ sd ~ sd").gain(0.8),
-  s("hh*8").gain(0.45).pan(-0.3),
-  s("~ ~ ~ cp").gain(0.6).pan(0.3)
-)"#,
-                None,
-            ),
-            Tab::editor(
-                "ambient.strudel",
-                r#"// Slow generative FM & triangle pad
-setcps(0.25)
-
-stack(
-  note("c3 g3 eb4 bb4").s("tri").attack(0.08).release(0.4).lpf(1200).gain(0.5),
-  note("<g4 f4 eb4 d4>").s("fm").slow(2).pan(0.25).gain(0.35),
-  s("bd ~ ~ ~").lpf(400).gain(0.7)
-)"#,
-                None,
-            ),
-        ];
+        let tabs = Vec::new();
 
         Self {
             audio: AudioEngine::new(),
@@ -204,19 +219,46 @@ stack(
             palette_query: String::new(),
             palette_selected: 0,
             palette_focus_pending: false,
+            menu_nav_active: None,
+            alt_down_last_frame: false,
+            alt_used_with_other: false,
             workspace_dir: None,
             workspace_tree: Vec::new(),
             workspace_files: Vec::new(),
             dialog_tx,
             dialog_rx,
             evaluated_code: None,
-            status_msg: "Ready — Ctrl+Enter to play".to_string(),
+            status_msg: "Ready — Choose a file to start".to_string(),
             is_error: false,
         }
     }
 
     fn theme(&self) -> Theme {
         THEMES[self.settings.theme_idx]
+    }
+
+    fn close_tab(&mut self, idx: usize) {
+        if idx >= self.tabs.len() {
+            return;
+        }
+        self.tabs.remove(idx);
+        if self.tabs.is_empty() {
+            self.active_tab = 0;
+        } else if idx < self.active_tab {
+            self.active_tab -= 1;
+        } else if self.active_tab >= self.tabs.len() {
+            self.active_tab = self.tabs.len() - 1;
+        }
+    }
+
+    fn run_menu_action(&mut self, ctx: &egui::Context, action: MenuAction) {
+        match action {
+            MenuAction::OpenFile => self.spawn_open_file_dialog(ctx),
+            MenuAction::OpenFolder => self.spawn_open_folder_dialog(ctx),
+            MenuAction::ToggleExplorer => self.sidebar_open = !self.sidebar_open,
+            MenuAction::ToggleConsole => self.console_open = !self.console_open,
+            MenuAction::OpenSettings => self.open_settings_tab(),
+        }
     }
 
     fn new_tab(&mut self) {
@@ -294,11 +336,15 @@ stack(
 
     fn save_active_tab(&mut self, ctx: &egui::Context) {
         let idx = self.active_tab;
-        if let TabKind::Editor { code, path } = &self.tabs[idx].kind {
+        let Some(tab) = self.tabs.get(idx) else {
+            return;
+        };
+        if let TabKind::Editor { code, path } = &tab.kind {
+            let tab_name = tab.name.clone();
             if let Some(p) = path {
                 match std::fs::write(p, code) {
                     Ok(()) => {
-                        self.status_msg = format!("Saved {}", self.tabs[idx].name);
+                        self.status_msg = format!("Saved {}", tab_name);
                         self.is_error = false;
                     }
                     Err(e) => {
@@ -309,7 +355,7 @@ stack(
             } else {
                 let tx = self.dialog_tx.clone();
                 let ctx = ctx.clone();
-                let default_name = self.tabs[idx].name.clone();
+                let default_name = tab_name;
                 let start_dir = self.workspace_dir.clone();
                 thread::spawn(move || {
                     if let Some(p) = save_file_dialog(start_dir.as_deref(), &default_name) {
@@ -456,7 +502,7 @@ stack(
             },
             PaletteItem {
                 label: "File: Close Current Tab".to_string(),
-                shortcut: String::new(),
+                shortcut: "Ctrl+W".to_string(),
                 action: PaletteAction::CloseTab,
             },
             PaletteItem {
@@ -516,14 +562,7 @@ stack(
             PaletteAction::Eval => self.evaluate(),
             PaletteAction::Stop => self.stop(),
             PaletteAction::NewTab => self.new_tab(),
-            PaletteAction::CloseTab => {
-                if self.tabs.len() > 1 {
-                    self.tabs.remove(self.active_tab);
-                    if self.active_tab >= self.tabs.len() {
-                        self.active_tab = self.tabs.len() - 1;
-                    }
-                }
-            }
+            PaletteAction::CloseTab => self.close_tab(self.active_tab),
             PaletteAction::OpenFile => self.spawn_open_file_dialog(ctx),
             PaletteAction::OpenFolder => self.spawn_open_folder_dialog(ctx),
             PaletteAction::SaveFile => self.save_active_tab(ctx),
@@ -554,10 +593,10 @@ stack(
     }
 
     fn evaluate(&mut self) {
-        let code_opt = match &self.tabs[self.active_tab].kind {
+        let code_opt = self.tabs.get(self.active_tab).and_then(|t| match &t.kind {
             TabKind::Editor { code, .. } => Some(code.clone()),
             TabKind::Settings => None,
-        };
+        });
         let Some(code) = code_opt else {
             return;
         };
@@ -567,11 +606,14 @@ stack(
                     self.settings.cps = cps;
                 }
                 if let Ok(mut st) = self.audio.state.lock() {
-                    let base_dir = match &self.tabs[self.active_tab].kind {
-                        TabKind::Editor { path: Some(p), .. } => p.parent().map(Path::to_path_buf),
-                        _ => None,
-                    }
-                    .or_else(|| self.workspace_dir.clone());
+                    let base_dir = self
+                        .tabs
+                        .get(self.active_tab)
+                        .and_then(|t| match &t.kind {
+                            TabKind::Editor { path: Some(p), .. } => p.parent().map(Path::to_path_buf),
+                            _ => None,
+                        })
+                        .or_else(|| self.workspace_dir.clone());
                     for raw_dir in &prog.sample_dirs {
                         let p = Path::new(raw_dir);
                         let resolved = if p.is_absolute() {
@@ -646,8 +688,93 @@ impl eframe::App for StrudelApp {
             (i.modifiers.ctrl && i.modifiers.shift && i.key_pressed(egui::Key::P))
                 || (i.modifiers.ctrl && i.key_pressed(egui::Key::K))
         });
+        let close_tab_pressed =
+            ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::W));
+        let prev_tab_pressed = ctx.input_mut(|i| {
+            i.consume_key(egui::Modifiers::CTRL | egui::Modifiers::SHIFT, egui::Key::Tab)
+        });
+        let next_tab_pressed =
+            ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::Tab));
+
+        // Alt menu navigation: direct Alt+<letter> or Alt tap to focus & navigate menu bar
+        let (alt_down, other_input_while_alt) = ctx.input(|i| {
+            let alt = i.modifiers.alt;
+            let other = i.pointer.any_pressed()
+                || i.events.iter().any(|ev| {
+                    matches!(ev, egui::Event::Key { pressed: true, .. } | egui::Event::Text(_))
+                });
+            (alt, other)
+        });
+        if !self.alt_down_last_frame && alt_down {
+            self.alt_used_with_other = false;
+        }
+        if alt_down && other_input_while_alt {
+            self.alt_used_with_other = true;
+        }
+        let mut alt_menu_action: Option<MenuAction> = None;
+        if !self.palette_open {
+            for item in MENU_ITEMS {
+                if ctx.input_mut(|i| i.consume_key(egui::Modifiers::ALT, item.key)) {
+                    alt_menu_action = Some(item.action);
+                    self.alt_used_with_other = true;
+                    self.menu_nav_active = None;
+                    break;
+                }
+            }
+        }
+        if self.alt_down_last_frame && !alt_down && !self.alt_used_with_other && !self.palette_open
+        {
+            self.menu_nav_active = if self.menu_nav_active.is_some() {
+                None
+            } else {
+                Some(0)
+            };
+        }
+        self.alt_down_last_frame = alt_down;
+
+        if let Some(action) = alt_menu_action {
+            self.run_menu_action(ctx, action);
+        }
+
+        if let Some(idx) = self.menu_nav_active {
+            if self.palette_open
+                || ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+            {
+                self.menu_nav_active = None;
+            } else if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowLeft))
+            {
+                self.menu_nav_active = Some(if idx == 0 {
+                    MENU_ITEMS.len() - 1
+                } else {
+                    idx - 1
+                });
+            } else if ctx
+                .input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight))
+            {
+                self.menu_nav_active = Some((idx + 1) % MENU_ITEMS.len());
+            } else if ctx.input_mut(|i| {
+                i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)
+                    || i.consume_key(egui::Modifiers::NONE, egui::Key::Space)
+            }) {
+                self.menu_nav_active = None;
+                self.run_menu_action(ctx, MENU_ITEMS[idx].action);
+            } else {
+                let mut hit = None;
+                for item in MENU_ITEMS {
+                    if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, item.key)) {
+                        hit = Some(item.action);
+                        break;
+                    }
+                }
+                if let Some(action) = hit {
+                    self.menu_nav_active = None;
+                    self.run_menu_action(ctx, action);
+                }
+            }
+        }
 
         if palette_pressed {
+            self.menu_nav_active = None;
             if self.palette_open && self.palette_mode == PaletteMode::Commands {
                 self.palette_open = false;
             } else {
@@ -655,6 +782,7 @@ impl eframe::App for StrudelApp {
             }
         }
         if quick_open_pressed {
+            self.menu_nav_active = None;
             if self.palette_open && self.palette_mode == PaletteMode::QuickOpen {
                 self.palette_open = false;
             } else {
@@ -687,6 +815,20 @@ impl eframe::App for StrudelApp {
         }
         if new_tab_pressed {
             self.new_tab();
+        }
+        if close_tab_pressed && !self.palette_open {
+            self.close_tab(self.active_tab);
+        }
+        if !self.palette_open && self.tabs.len() > 1 {
+            if prev_tab_pressed {
+                self.active_tab = if self.active_tab == 0 {
+                    self.tabs.len() - 1
+                } else {
+                    self.active_tab - 1
+                };
+            } else if next_tab_pressed {
+                self.active_tab = (self.active_tab + 1) % self.tabs.len();
+            }
         }
 
         let t = self.theme();
@@ -790,32 +932,29 @@ impl eframe::App for StrudelApp {
                     ui.add(egui::Image::new(&self.logo_tex).fit_to_exact_size(Vec2::splat(15.0)));
                     ui.add_space(8.0);
 
-                    // Minimal top menu items like VS Code
-                    let menu_btn = |ui: &mut egui::Ui, label: &str| {
-                        ui.add(
-                            egui::Button::new(RichText::new(label).size(12.0).color(t.text_muted))
-                                .frame(false),
-                        )
-                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                    };
-                    if menu_btn(ui, "File").clicked() {
-                        self.spawn_open_file_dialog(ctx);
+                    // Minimal top menu items like VS Code (Alt / Alt+<letter> navigable)
+                    let show_mnemonics = alt_down || self.menu_nav_active.is_some();
+                    let mut clicked_menu_action: Option<MenuAction> = None;
+                    let mut hovered_any_menu = false;
+                    for (idx, item) in MENU_ITEMS.iter().enumerate() {
+                        let is_selected = self.menu_nav_active == Some(idx);
+                        let resp = menu_item_button(ui, item, is_selected, show_mnemonics, &t);
+                        if resp.hovered() {
+                            hovered_any_menu = true;
+                        }
+                        if resp.clicked() {
+                            clicked_menu_action = Some(item.action);
+                        }
+                        ui.add_space(2.0);
                     }
-                    ui.add_space(4.0);
-                    if menu_btn(ui, "Folder").clicked() {
-                        self.spawn_open_folder_dialog(ctx);
-                    }
-                    ui.add_space(4.0);
-                    if menu_btn(ui, "Explorer").clicked() {
-                        self.sidebar_open = !self.sidebar_open;
-                    }
-                    ui.add_space(4.0);
-                    if menu_btn(ui, "Console").clicked() {
-                        self.console_open = !self.console_open;
-                    }
-                    ui.add_space(4.0);
-                    if menu_btn(ui, "Settings").clicked() {
-                        self.open_settings_tab();
+                    if let Some(action) = clicked_menu_action {
+                        self.menu_nav_active = None;
+                        self.run_menu_action(ctx, action);
+                    } else if self.menu_nav_active.is_some()
+                        && !hovered_any_menu
+                        && ctx.input(|i| i.pointer.any_pressed())
+                    {
+                        self.menu_nav_active = None;
                     }
 
                     // VS Code-style minimal window controls on the top right (painted vectors)
@@ -928,20 +1067,18 @@ impl eframe::App for StrudelApp {
                                     {
                                         self.active_tab = i;
                                     }
-                                    if self.tabs.len() > 1 {
-                                        ui.add_space(6.0);
-                                        if ui
-                                            .add(
-                                                egui::Label::new(
-                                                    RichText::new("x").size(11.5).color(t.text_muted),
-                                                )
-                                                .sense(egui::Sense::click()),
+                                    ui.add_space(6.0);
+                                    if ui
+                                        .add(
+                                            egui::Label::new(
+                                                RichText::new("x").size(11.5).color(t.text_muted),
                                             )
-                                            .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                            .clicked()
-                                        {
-                                            close_idx = Some(i);
-                                        }
+                                            .sense(egui::Sense::click()),
+                                        )
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                        .clicked()
+                                    {
+                                        close_idx = Some(i);
                                     }
                                 });
                             })
@@ -956,10 +1093,7 @@ impl eframe::App for StrudelApp {
                     }
 
                     if let Some(idx) = close_idx {
-                        self.tabs.remove(idx);
-                        if self.active_tab >= self.tabs.len() {
-                            self.active_tab = self.tabs.len() - 1;
-                        }
+                        self.close_tab(idx);
                     }
 
                     ui.add_space(8.0);
@@ -974,32 +1108,43 @@ impl eframe::App for StrudelApp {
                         self.new_tab();
                     }
 
+                    let has_editor = self
+                        .tabs
+                        .get(self.active_tab)
+                        .is_some_and(|tab| matches!(tab.kind, TabKind::Editor { .. }));
+
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.add_space(12.0);
+                        let (btn_rect, btn_resp) =
+                            ui.allocate_exact_size(Vec2::splat(24.0), egui::Sense::click());
+                        let btn_resp = btn_resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                        if btn_resp.hovered() {
+                            ui.painter().rect_filled(btn_rect, 4.0, t.bg_hover);
+                        }
+                        let c = btn_rect.center();
                         if playing {
-                            if ui
-                                .add(
-                                    egui::Button::new(
-                                        RichText::new("Stop").size(12.5).color(t.accent_red),
-                                    )
-                                    .frame(false),
-                                )
-                                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                .clicked()
-                            {
+                            let sq = egui::Rect::from_center_size(c, Vec2::splat(9.0));
+                            ui.painter().rect_filled(sq, 1.5, t.accent_red);
+                            if btn_resp.on_hover_text("Stop (Ctrl+.)").clicked() {
                                 self.stop();
                             }
                         } else {
-                            if ui
-                                .add(
-                                    egui::Button::new(
-                                        RichText::new("Run").size(12.5).color(t.accent_green),
-                                    )
-                                    .frame(false),
-                                )
-                                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                .clicked()
-                            {
+                            let icon_color = if has_editor {
+                                t.accent_green
+                            } else {
+                                t.text_muted
+                            };
+                            let pts = vec![
+                                c + Vec2::new(-3.5, -5.0),
+                                c + Vec2::new(5.0, 0.0),
+                                c + Vec2::new(-3.5, 5.0),
+                            ];
+                            ui.painter().add(egui::Shape::convex_polygon(
+                                pts,
+                                icon_color,
+                                Stroke::NONE,
+                            ));
+                            if btn_resp.on_hover_text("Run (Ctrl+Enter)").clicked() {
                                 self.evaluate();
                             }
                         }
@@ -1137,7 +1282,7 @@ impl eframe::App for StrudelApp {
                         });
                     });
                     ui.add_space(6.0);
-                    egui::ScrollArea::vertical()
+                    egui::ScrollArea::both()
                         .auto_shrink([false; 2])
                         .stick_to_bottom(true)
                         .show(ui, |ui| {
@@ -1154,10 +1299,13 @@ impl eframe::App for StrudelApp {
                                 } else {
                                     t.text_primary
                                 };
-                                ui.label(
-                                    RichText::new(&entry.text)
-                                        .font(FontId::new(12.0, FontFamily::Monospace))
-                                        .color(col),
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&entry.text)
+                                            .font(FontId::new(12.0, FontFamily::Monospace))
+                                            .color(col),
+                                    )
+                                    .extend(),
                                 );
                                 ui.add_space(2.0);
                             }
@@ -1226,57 +1374,69 @@ impl eframe::App for StrudelApp {
 
                         if self.open_editors_expanded {
                             ui.add_space(4.0);
-                            let mut switch_to: Option<usize> = None;
-                            for (i, tab) in self.tabs.iter().enumerate() {
-                                if tab.is_settings() {
-                                    continue;
-                                }
-                                let is_active = i == self.active_tab;
-                                let row_bg = if is_active {
-                                    t.bg_hover
-                                } else {
-                                    Color32::TRANSPARENT
-                                };
-                                let fg = if is_active {
-                                    t.text_primary
-                                } else {
-                                    t.text_muted
-                                };
-                                let resp = egui::Frame::none()
-                                    .fill(row_bg)
-                                    .rounding(3.0)
-                                    .inner_margin(egui::Margin::symmetric(10.0, 5.0))
+                            if !self.tabs.iter().any(|tab| !tab.is_settings()) {
+                                egui::Frame::none()
+                                    .inner_margin(egui::Margin::symmetric(10.0, 4.0))
                                     .show(ui, |ui| {
-                                        ui.set_width(ui.available_width());
-                                        ui.horizontal(|ui| {
-                                            ui.add_space(12.0);
-                                            if is_active && playing {
-                                                let (dot_r, _) = ui.allocate_exact_size(
-                                                    Vec2::splat(8.0),
-                                                    egui::Sense::hover(),
+                                        ui.label(
+                                            RichText::new("No open editors")
+                                                .size(12.0)
+                                                .color(t.text_muted),
+                                        );
+                                    });
+                            } else {
+                                let mut switch_to: Option<usize> = None;
+                                for (i, tab) in self.tabs.iter().enumerate() {
+                                    if tab.is_settings() {
+                                        continue;
+                                    }
+                                    let is_active = i == self.active_tab;
+                                    let row_bg = if is_active {
+                                        t.bg_hover
+                                    } else {
+                                        Color32::TRANSPARENT
+                                    };
+                                    let fg = if is_active {
+                                        t.text_primary
+                                    } else {
+                                        t.text_muted
+                                    };
+                                    let resp = egui::Frame::none()
+                                        .fill(row_bg)
+                                        .rounding(3.0)
+                                        .inner_margin(egui::Margin::symmetric(10.0, 5.0))
+                                        .show(ui, |ui| {
+                                            ui.set_width(ui.available_width());
+                                            ui.horizontal(|ui| {
+                                                ui.add_space(12.0);
+                                                if is_active && playing {
+                                                    let (dot_r, _) = ui.allocate_exact_size(
+                                                        Vec2::splat(8.0),
+                                                        egui::Sense::hover(),
+                                                    );
+                                                    ui.painter().circle_filled(
+                                                        dot_r.center(),
+                                                        3.0,
+                                                        t.accent_green,
+                                                    );
+                                                    ui.add_space(4.0);
+                                                }
+                                                ui.label(
+                                                    RichText::new(&tab.name).size(12.5).color(fg),
                                                 );
-                                                ui.painter().circle_filled(
-                                                    dot_r.center(),
-                                                    3.0,
-                                                    t.accent_green,
-                                                );
-                                                ui.add_space(4.0);
-                                            }
-                                            ui.label(
-                                                RichText::new(&tab.name).size(12.5).color(fg),
-                                            );
-                                        });
-                                    })
-                                    .response
-                                    .interact(egui::Sense::click())
-                                    .on_hover_cursor(egui::CursorIcon::PointingHand);
-                                if resp.clicked() {
-                                    switch_to = Some(i);
+                                            });
+                                        })
+                                        .response
+                                        .interact(egui::Sense::click())
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand);
+                                    if resp.clicked() {
+                                        switch_to = Some(i);
+                                    }
+                                    ui.add_space(1.0);
                                 }
-                                ui.add_space(1.0);
-                            }
-                            if let Some(i) = switch_to {
-                                self.active_tab = i;
+                                if let Some(i) = switch_to {
+                                    self.active_tab = i;
+                                }
                             }
                         }
 
@@ -1304,10 +1464,13 @@ impl eframe::App for StrudelApp {
                                             .color(t.text_muted),
                                     );
                                 } else {
-                                    let active_path = match &self.tabs[self.active_tab].kind {
-                                        TabKind::Editor { path, .. } => path.clone(),
-                                        TabKind::Settings => None,
-                                    };
+                                    let active_path =
+                                        self.tabs.get(self.active_tab).and_then(|tab| {
+                                            match &tab.kind {
+                                                TabKind::Editor { path, .. } => path.clone(),
+                                                TabKind::Settings => None,
+                                            }
+                                        });
                                     let mut open_path: Option<PathBuf> = None;
                                     render_workspace_tree(
                                         ui,
@@ -1360,8 +1523,13 @@ impl eframe::App for StrudelApp {
                     .inner_margin(egui::Margin::symmetric(18.0, 9.0))
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
+                            let breadcrumb = self
+                                .tabs
+                                .get(self.active_tab)
+                                .map(|tab| format!("tide / {}", tab.name))
+                                .unwrap_or_else(|| "tide".to_string());
                             ui.label(
-                                RichText::new(format!("tide / {}", self.tabs[self.active_tab].name))
+                                RichText::new(breadcrumb)
                                     .size(12.0)
                                     .color(t.text_muted),
                             );
@@ -1399,11 +1567,97 @@ impl eframe::App for StrudelApp {
                         });
                     });
 
-                egui::ScrollArea::vertical()
-                    .auto_shrink([false; 2])
-                    .show(ui, |ui| {
-                        let is_settings = self.tabs[self.active_tab].is_settings();
-                        if is_settings {
+                if self.tabs.is_empty() {
+                    let avail = ui.available_size();
+                    egui::ScrollArea::vertical()
+                        .auto_shrink([false; 2])
+                        .show(ui, |ui| {
+                            ui.vertical_centered(|ui| {
+                                ui.add_space(((avail.y - 250.0) * 0.42).max(24.0));
+                                ui.add(
+                                    egui::Image::new(&self.logo_tex)
+                                        .fit_to_exact_size(Vec2::splat(44.0)),
+                                );
+                                ui.add_space(14.0);
+                                ui.label(
+                                    RichText::new("Choose a file to start")
+                                        .size(15.0)
+                                        .color(t.text_primary),
+                                );
+                                ui.add_space(6.0);
+                                ui.label(
+                                    RichText::new(
+                                        "Open a Strudel file, open a folder, or create a new tab",
+                                    )
+                                    .size(12.5)
+                                    .color(t.text_muted),
+                                );
+                                ui.add_space(20.0);
+
+                                let mut action_choice: Option<u8> = None;
+                                for (idx, label, shortcut) in [
+                                    (0u8, "Open File...", "Ctrl+O"),
+                                    (1u8, "Open Folder...", "Ctrl+Shift+O"),
+                                    (2u8, "New File", "Ctrl+N"),
+                                    (3u8, "Command Palette", "Ctrl+K"),
+                                ] {
+                                    let resp = egui::Frame::none()
+                                        .fill(Color32::TRANSPARENT)
+                                        .rounding(4.0)
+                                        .inner_margin(egui::Margin::symmetric(14.0, 6.0))
+                                        .show(ui, |ui| {
+                                            ui.set_width(240.0);
+                                            ui.horizontal(|ui| {
+                                                ui.label(
+                                                    RichText::new(label)
+                                                        .size(12.5)
+                                                        .color(t.accent_blue),
+                                                );
+                                                ui.with_layout(
+                                                    egui::Layout::right_to_left(
+                                                        egui::Align::Center,
+                                                    ),
+                                                    |ui| {
+                                                        ui.label(
+                                                            RichText::new(shortcut)
+                                                                .font(FontId::new(
+                                                                    11.5,
+                                                                    FontFamily::Monospace,
+                                                                ))
+                                                                .color(t.text_muted),
+                                                        );
+                                                    },
+                                                );
+                                            });
+                                        })
+                                        .response
+                                        .interact(egui::Sense::click())
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand);
+                                    if resp.hovered() {
+                                        ui.painter().rect_stroke(
+                                            resp.rect,
+                                            4.0,
+                                            Stroke::new(1.0, t.border),
+                                        );
+                                    }
+                                    if resp.clicked() {
+                                        action_choice = Some(idx);
+                                    }
+                                    ui.add_space(2.0);
+                                }
+                                match action_choice {
+                                    Some(0) => self.spawn_open_file_dialog(ctx),
+                                    Some(1) => self.spawn_open_folder_dialog(ctx),
+                                    Some(2) => self.new_tab(),
+                                    Some(3) => self.open_palette(PaletteMode::Commands),
+                                    _ => {}
+                                }
+                            });
+                        });
+                } else if self.tabs[self.active_tab].is_settings() {
+                    egui::ScrollArea::vertical()
+                        .auto_shrink([false; 2])
+                        .show(ui, |ui| {
                             egui::Frame::none()
                                 .inner_margin(egui::Margin::symmetric(32.0, 22.0))
                                 .show(ui, |ui| {
@@ -1521,6 +1775,10 @@ impl eframe::App for StrudelApp {
                                         ("Ctrl+P", "Quick Open"),
                                         ("Ctrl+S", "Save File"),
                                         ("Ctrl+N", "New Tab"),
+                                        ("Ctrl+W", "Close Tab"),
+                                        ("Ctrl+Tab", "Next Tab"),
+                                        ("Ctrl+Shift+Tab", "Previous Tab"),
+                                        ("Alt / Alt+F..S", "Menu Navigation"),
                                         ("Ctrl+,", "Open Settings"),
                                         ("Ctrl+B", "Toggle Explorer"),
                                         ("Ctrl+J", "Toggle Console"),
@@ -1539,7 +1797,11 @@ impl eframe::App for StrudelApp {
                                         ui.add_space(2.0);
                                     }
                                 });
-                        } else {
+                        });
+                } else {
+                    egui::ScrollArea::both()
+                        .auto_shrink([false; 2])
+                        .show(ui, |ui| {
                             let font_size = self.settings.font_size;
                             let code_lines = match &self.tabs[self.active_tab].kind {
                                 TabKind::Editor { code, .. } => code.lines().count().max(1),
@@ -1569,10 +1831,10 @@ impl eframe::App for StrudelApp {
                                         }
 
                                         let mut layouter =
-                                            |ui: &egui::Ui, string: &str, wrap_width: f32| {
+                                            |ui: &egui::Ui, string: &str, _wrap_width: f32| {
                                                 let mut job =
                                                     highlight_strudel(string, font_size, &t);
-                                                job.wrap.max_width = wrap_width;
+                                                job.wrap.max_width = f32::INFINITY;
                                                 ui.fonts(|f| f.layout_job(job))
                                             };
 
@@ -1626,8 +1888,8 @@ impl eframe::App for StrudelApp {
                                         }
                                     });
                                 });
-                        }
-                    });
+                        });
+                }
             });
 
         // Command Palette (Zed style)
@@ -1821,7 +2083,6 @@ fn highlight_strudel(text: &str, font_size: f32, t: &Theme) -> egui::text::Layou
                 egui::TextFormat {
                     font_id: font_id.clone(),
                     color: t.text_muted,
-                    italics: true,
                     ..Default::default()
                 },
             );
@@ -1844,7 +2105,6 @@ fn highlight_strudel(text: &str, font_size: f32, t: &Theme) -> egui::text::Layou
                 egui::TextFormat {
                     font_id: font_id.clone(),
                     color: t.text_muted,
-                    italics: true,
                     ..Default::default()
                 },
             );
@@ -2404,7 +2664,7 @@ fn render_workspace_tree(
                             ui.allocate_exact_size(Vec2::splat(12.0), egui::Sense::hover());
                         paint_chevron(ui, chev_rect, node.expanded, t.text_muted);
                         ui.add_space(5.0);
-                        ui.label(RichText::new(&node.name).size(12.5).color(t.text_primary));
+                        ui.label(RichText::new(&node.name).size(12.5).color(t.text_muted));
                     });
                 })
                 .response
@@ -2459,6 +2719,144 @@ fn render_workspace_tree(
             ui.add_space(1.0);
         }
     }
+}
+
+fn configure_fonts(ctx: &egui::Context) {
+    let mut fonts = egui::FontDefinitions::default();
+    let fallback_paths: &[(&str, &str)] = &[
+        (
+            "dejavu_mono",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
+        ),
+        (
+            "dejavu_mono_alt",
+            "/usr/share/fonts/dejavu-sans-mono-fonts/DejaVuSansMono.ttf",
+        ),
+        (
+            "noto_mono",
+            "/usr/share/fonts/truetype/noto/NotoSansMono-Regular.ttf",
+        ),
+        (
+            "noto_mono_vf",
+            "/usr/share/fonts/google-noto-vf/NotoSansMono[wght].ttf",
+        ),
+        (
+            "liberation_mono",
+            "/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf",
+        ),
+        (
+            "adwaita_mono",
+            "/usr/share/fonts/adwaita-mono-fonts/AdwaitaMono-Regular.ttf",
+        ),
+        (
+            "noto_symbols2",
+            "/usr/share/fonts/truetype/noto/NotoSansSymbols2-Regular.ttf",
+        ),
+        ("symbola", "/usr/share/fonts/gdouros-symbola/Symbola.ttf"),
+        (
+            "macos_courier",
+            "/System/Library/Fonts/Supplemental/Courier New.ttf",
+        ),
+        ("win_consolas", "C:\\Windows\\Fonts\\consola.ttf"),
+    ];
+    for &(name, path) in fallback_paths {
+        if let Ok(bytes) = std::fs::read(path) {
+            fonts
+                .font_data
+                .insert(name.to_owned(), egui::FontData::from_owned(bytes));
+            if let Some(family) = fonts.families.get_mut(&FontFamily::Monospace) {
+                family.push(name.to_owned());
+            }
+            if let Some(family) = fonts.families.get_mut(&FontFamily::Proportional) {
+                family.push(name.to_owned());
+            }
+        }
+    }
+    ctx.set_fonts(fonts);
+}
+
+fn menu_item_button(
+    ui: &mut egui::Ui,
+    item: &MenuItemDef,
+    selected: bool,
+    show_mnemonic: bool,
+    t: &Theme,
+) -> egui::Response {
+    let font_id = FontId::proportional(12.0);
+    let fg = if selected {
+        t.text_primary
+    } else {
+        t.text_muted
+    };
+    let mut job = egui::text::LayoutJob::default();
+    if show_mnemonic && item.mnemonic_idx < item.label.len() {
+        let ch_len = item.label[item.mnemonic_idx..]
+            .chars()
+            .next()
+            .map(|c| c.len_utf8())
+            .unwrap_or(1);
+        let prefix = &item.label[..item.mnemonic_idx];
+        let mnemonic = &item.label[item.mnemonic_idx..item.mnemonic_idx + ch_len];
+        let suffix = &item.label[item.mnemonic_idx + ch_len..];
+        if !prefix.is_empty() {
+            job.append(
+                prefix,
+                0.0,
+                egui::TextFormat {
+                    font_id: font_id.clone(),
+                    color: fg,
+                    ..Default::default()
+                },
+            );
+        }
+        job.append(
+            mnemonic,
+            0.0,
+            egui::TextFormat {
+                font_id: font_id.clone(),
+                color: fg,
+                underline: Stroke::new(1.0, fg),
+                ..Default::default()
+            },
+        );
+        if !suffix.is_empty() {
+            job.append(
+                suffix,
+                0.0,
+                egui::TextFormat {
+                    font_id,
+                    color: fg,
+                    ..Default::default()
+                },
+            );
+        }
+    } else {
+        job.append(
+            item.label,
+            0.0,
+            egui::TextFormat {
+                font_id,
+                color: fg,
+                ..Default::default()
+            },
+        );
+    }
+
+    let bg = if selected {
+        t.bg_hover
+    } else {
+        Color32::TRANSPARENT
+    };
+    egui::Frame::none()
+        .fill(bg)
+        .rounding(3.0)
+        .inner_margin(egui::Margin::symmetric(6.0, 3.0))
+        .show(ui, |ui| {
+            ui.add(egui::Label::new(job).selectable(false));
+        })
+        .response
+        .interact(egui::Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 fn main() -> eframe::Result<()> {
