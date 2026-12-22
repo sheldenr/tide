@@ -1,0 +1,2480 @@
+mod audio;
+mod js_eval;
+mod logo;
+mod pattern;
+mod theme;
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::thread;
+
+use eframe::egui;
+use egui::{Color32, FontFamily, FontId, RichText, Stroke, Vec2};
+
+use audio::AudioEngine;
+use js_eval::evaluate_strudel;
+use theme::{apply_theme, Theme, THEMES};
+
+#[derive(Clone, PartialEq)]
+enum TabKind {
+    Editor { code: String, path: Option<PathBuf> },
+    Settings,
+}
+
+struct Tab {
+    name: String,
+    kind: TabKind,
+}
+
+impl Tab {
+    fn editor(name: impl Into<String>, code: impl Into<String>, path: Option<PathBuf>) -> Self {
+        Self {
+            name: name.into(),
+            kind: TabKind::Editor {
+                code: code.into(),
+                path,
+            },
+        }
+    }
+
+    fn is_settings(&self) -> bool {
+        matches!(self.kind, TabKind::Settings)
+    }
+}
+
+struct Settings {
+    font_size: f32,
+    show_line_numbers: bool,
+    show_visualizer: bool,
+    master_gain: f32,
+    cps: f64,
+    theme_idx: usize,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            font_size: 14.0,
+            show_line_numbers: true,
+            show_visualizer: true,
+            master_gain: 0.8,
+            cps: 0.5,
+            theme_idx: 0,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum PaletteMode {
+    Commands,
+    QuickOpen,
+}
+
+#[derive(Clone)]
+enum PaletteAction {
+    Eval,
+    Stop,
+    NewTab,
+    CloseTab,
+    OpenFile,
+    OpenFolder,
+    SaveFile,
+    OpenSettingsTab,
+    ToggleSidebar,
+    ToggleConsole,
+    ToggleLineNumbers,
+    ToggleVisualizer,
+    SwitchTab(usize),
+    OpenWorkspaceFile(PathBuf),
+    SetTheme(usize),
+}
+
+struct PaletteItem {
+    label: String,
+    shortcut: String,
+    action: PaletteAction,
+}
+
+enum DialogResult {
+    OpenFile(PathBuf),
+    OpenFolder(PathBuf),
+    SaveFile(usize, PathBuf),
+}
+
+struct WorkspaceNode {
+    name: String,
+    path: PathBuf,
+    is_dir: bool,
+    expanded: bool,
+    children: Vec<WorkspaceNode>,
+}
+
+struct ConsoleEntry {
+    is_error: bool,
+    text: String,
+}
+
+struct StrudelApp {
+    audio: AudioEngine,
+    logo_tex: egui::TextureHandle,
+    tabs: Vec<Tab>,
+    active_tab: usize,
+    settings: Settings,
+    sidebar_open: bool,
+    open_editors_expanded: bool,
+    folder_expanded: bool,
+    console_open: bool,
+    console_entries: Vec<ConsoleEntry>,
+    palette_open: bool,
+    palette_mode: PaletteMode,
+    palette_query: String,
+    palette_selected: usize,
+    palette_focus_pending: bool,
+    workspace_dir: Option<PathBuf>,
+    workspace_tree: Vec<WorkspaceNode>,
+    workspace_files: Vec<PathBuf>,
+    dialog_tx: Sender<DialogResult>,
+    dialog_rx: Receiver<DialogResult>,
+    evaluated_code: Option<String>,
+    status_msg: String,
+    is_error: bool,
+}
+
+impl StrudelApp {
+    fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        let settings = Settings::default();
+        apply_theme(&cc.egui_ctx, &THEMES[settings.theme_idx]);
+        let logo_tex = logo::load_logo_texture(&cc.egui_ctx);
+        let (dialog_tx, dialog_rx) = mpsc::channel();
+
+        let tabs = vec![
+            Tab::editor(
+                "scratch.strudel",
+                r#"// Press Ctrl+Enter to evaluate, Ctrl+. to stop
+setcps(0.5)
+
+stack(
+  s("bd [hh hh] sd [hh bd]").gain(0.9),
+  note("c2 ~ eb2 g2").s("saw").lpf(900).gain(0.45),
+  note("<c4 eb4 g4 bb4>").s("fm").decay(0.25).gain(0.35)
+)"#,
+                None,
+            ),
+            Tab::editor(
+                "drums.strudel",
+                r#"// Classic 4-on-the-floor + syncopated hats
+setcps(0.55)
+
+stack(
+  s("bd*4").gain(0.95),
+  s("~ sd ~ sd").gain(0.8),
+  s("hh*8").gain(0.45).pan(-0.3),
+  s("~ ~ ~ cp").gain(0.6).pan(0.3)
+)"#,
+                None,
+            ),
+            Tab::editor(
+                "ambient.strudel",
+                r#"// Slow generative FM & triangle pad
+setcps(0.25)
+
+stack(
+  note("c3 g3 eb4 bb4").s("tri").attack(0.08).release(0.4).lpf(1200).gain(0.5),
+  note("<g4 f4 eb4 d4>").s("fm").slow(2).pan(0.25).gain(0.35),
+  s("bd ~ ~ ~").lpf(400).gain(0.7)
+)"#,
+                None,
+            ),
+        ];
+
+        Self {
+            audio: AudioEngine::new(),
+            logo_tex,
+            tabs,
+            active_tab: 0,
+            settings,
+            sidebar_open: true,
+            open_editors_expanded: true,
+            folder_expanded: true,
+            console_open: false,
+            console_entries: Vec::new(),
+            palette_open: false,
+            palette_mode: PaletteMode::Commands,
+            palette_query: String::new(),
+            palette_selected: 0,
+            palette_focus_pending: false,
+            workspace_dir: None,
+            workspace_tree: Vec::new(),
+            workspace_files: Vec::new(),
+            dialog_tx,
+            dialog_rx,
+            evaluated_code: None,
+            status_msg: "Ready — Ctrl+Enter to play".to_string(),
+            is_error: false,
+        }
+    }
+
+    fn theme(&self) -> Theme {
+        THEMES[self.settings.theme_idx]
+    }
+
+    fn new_tab(&mut self) {
+        let idx = self.tabs.len() + 1;
+        self.tabs.push(Tab::editor(
+            format!("untitled-{}.strudel", idx),
+            "s(\"bd sd hh cp\")\n",
+            None,
+        ));
+        self.active_tab = self.tabs.len() - 1;
+    }
+
+    fn open_settings_tab(&mut self) {
+        if let Some(idx) = self.tabs.iter().position(|t| t.is_settings()) {
+            self.active_tab = idx;
+        } else {
+            self.tabs.push(Tab {
+                name: "Settings".to_string(),
+                kind: TabKind::Settings,
+            });
+            self.active_tab = self.tabs.len() - 1;
+        }
+    }
+
+    fn open_file_from_path(&mut self, path: PathBuf) {
+        if let Some(idx) = self.tabs.iter().position(|t| match &t.kind {
+            TabKind::Editor { path: Some(p), .. } => p == &path,
+            _ => false,
+        }) {
+            self.active_tab = idx;
+            return;
+        }
+        match std::fs::read_to_string(&path) {
+            Ok(code) => {
+                let name = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("file.strudel")
+                    .to_string();
+                self.tabs.push(Tab::editor(name.clone(), code, Some(path)));
+                self.active_tab = self.tabs.len() - 1;
+                self.status_msg = format!("Opened {}", name);
+                self.is_error = false;
+            }
+            Err(e) => {
+                self.status_msg = format!("Open failed: {}", e);
+                self.is_error = true;
+            }
+        }
+    }
+
+    fn spawn_open_file_dialog(&self, ctx: &egui::Context) {
+        let tx = self.dialog_tx.clone();
+        let ctx = ctx.clone();
+        let start_dir = self.workspace_dir.clone();
+        thread::spawn(move || {
+            if let Some(path) = pick_file_dialog(start_dir.as_deref()) {
+                let _ = tx.send(DialogResult::OpenFile(path));
+                ctx.request_repaint();
+            }
+        });
+    }
+
+    fn spawn_open_folder_dialog(&self, ctx: &egui::Context) {
+        let tx = self.dialog_tx.clone();
+        let ctx = ctx.clone();
+        let start_dir = self.workspace_dir.clone();
+        thread::spawn(move || {
+            if let Some(dir) = pick_folder_dialog(start_dir.as_deref()) {
+                let _ = tx.send(DialogResult::OpenFolder(dir));
+                ctx.request_repaint();
+            }
+        });
+    }
+
+    fn save_active_tab(&mut self, ctx: &egui::Context) {
+        let idx = self.active_tab;
+        if let TabKind::Editor { code, path } = &self.tabs[idx].kind {
+            if let Some(p) = path {
+                match std::fs::write(p, code) {
+                    Ok(()) => {
+                        self.status_msg = format!("Saved {}", self.tabs[idx].name);
+                        self.is_error = false;
+                    }
+                    Err(e) => {
+                        self.status_msg = format!("Save failed: {}", e);
+                        self.is_error = true;
+                    }
+                }
+            } else {
+                let tx = self.dialog_tx.clone();
+                let ctx = ctx.clone();
+                let default_name = self.tabs[idx].name.clone();
+                let start_dir = self.workspace_dir.clone();
+                thread::spawn(move || {
+                    if let Some(p) = save_file_dialog(start_dir.as_deref(), &default_name) {
+                        let _ = tx.send(DialogResult::SaveFile(idx, p));
+                        ctx.request_repaint();
+                    }
+                });
+            }
+        }
+    }
+
+    fn process_dialog_results(&mut self) {
+        while let Ok(res) = self.dialog_rx.try_recv() {
+            match res {
+                DialogResult::OpenFile(path) => self.open_file_from_path(path),
+                DialogResult::OpenFolder(dir) => {
+                    self.workspace_tree = scan_workspace_tree(&dir, 0);
+                    self.workspace_files = collect_tree_files(&self.workspace_tree);
+                    let folder_name = dir
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("folder")
+                        .to_string();
+                    let samples_dir = if folder_name.eq_ignore_ascii_case("samples") {
+                        Some(dir.clone())
+                    } else if dir.join("samples").is_dir() {
+                        Some(dir.join("samples"))
+                    } else {
+                        None
+                    };
+                    let mut loaded_count = 0usize;
+                    if let Some(sdir) = samples_dir {
+                        if let Ok(mut st) = self.audio.state.lock() {
+                            loaded_count = audio::load_samples_into(&mut st.sample_bank, &sdir);
+                        }
+                    }
+                    self.workspace_dir = Some(dir);
+                    self.sidebar_open = true;
+                    self.status_msg = if loaded_count > 0 {
+                        format!(
+                            "Opened {} ({} files, {} samples)",
+                            folder_name,
+                            self.workspace_files.len(),
+                            loaded_count
+                        )
+                    } else {
+                        format!(
+                            "Opened folder {} ({} files)",
+                            folder_name,
+                            self.workspace_files.len()
+                        )
+                    };
+                    self.is_error = false;
+                }
+                DialogResult::SaveFile(idx, path) => {
+                    if let Some(tab) = self.tabs.get_mut(idx) {
+                        if let TabKind::Editor { code, path: tab_path } = &mut tab.kind {
+                            match std::fs::write(&path, code.as_str()) {
+                                Ok(()) => {
+                                    tab.name = path
+                                        .file_name()
+                                        .and_then(|n| n.to_str())
+                                        .unwrap_or("untitled.strudel")
+                                        .to_string();
+                                    *tab_path = Some(path);
+                                    self.status_msg = format!("Saved {}", tab.name);
+                                    self.is_error = false;
+                                }
+                                Err(e) => {
+                                    self.status_msg = format!("Save failed: {}", e);
+                                    self.is_error = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn open_palette(&mut self, mode: PaletteMode) {
+        self.palette_open = true;
+        self.palette_mode = mode;
+        self.palette_query.clear();
+        self.palette_selected = 0;
+        self.palette_focus_pending = true;
+    }
+
+    fn build_palette_items(&self) -> Vec<PaletteItem> {
+        if self.palette_mode == PaletteMode::QuickOpen {
+            let mut items = Vec::new();
+            for (i, tab) in self.tabs.iter().enumerate() {
+                items.push(PaletteItem {
+                    label: tab.name.clone(),
+                    shortcut: "open tab".to_string(),
+                    action: PaletteAction::SwitchTab(i),
+                });
+            }
+            for path in &self.workspace_files {
+                let rel = self
+                    .workspace_dir
+                    .as_ref()
+                    .and_then(|d| path.strip_prefix(d).ok())
+                    .unwrap_or(path);
+                items.push(PaletteItem {
+                    label: rel.to_string_lossy().to_string(),
+                    shortcut: "file".to_string(),
+                    action: PaletteAction::OpenWorkspaceFile(path.clone()),
+                });
+            }
+            return items;
+        }
+
+        let mut items = vec![
+            PaletteItem {
+                label: "Pattern: Evaluate & Play".to_string(),
+                shortcut: "Ctrl+Enter".to_string(),
+                action: PaletteAction::Eval,
+            },
+            PaletteItem {
+                label: "Pattern: Stop Playback".to_string(),
+                shortcut: "Ctrl+.".to_string(),
+                action: PaletteAction::Stop,
+            },
+            PaletteItem {
+                label: "File: Open File...".to_string(),
+                shortcut: "Ctrl+O".to_string(),
+                action: PaletteAction::OpenFile,
+            },
+            PaletteItem {
+                label: "File: Open Folder...".to_string(),
+                shortcut: "Ctrl+Shift+O".to_string(),
+                action: PaletteAction::OpenFolder,
+            },
+            PaletteItem {
+                label: "File: Save".to_string(),
+                shortcut: "Ctrl+S".to_string(),
+                action: PaletteAction::SaveFile,
+            },
+            PaletteItem {
+                label: "File: New Tab".to_string(),
+                shortcut: "Ctrl+N".to_string(),
+                action: PaletteAction::NewTab,
+            },
+            PaletteItem {
+                label: "File: Close Current Tab".to_string(),
+                shortcut: String::new(),
+                action: PaletteAction::CloseTab,
+            },
+            PaletteItem {
+                label: "Preferences: Open Settings".to_string(),
+                shortcut: "Ctrl+,".to_string(),
+                action: PaletteAction::OpenSettingsTab,
+            },
+            PaletteItem {
+                label: "View: Toggle Explorer".to_string(),
+                shortcut: "Ctrl+B".to_string(),
+                action: PaletteAction::ToggleSidebar,
+            },
+            PaletteItem {
+                label: "View: Toggle Console".to_string(),
+                shortcut: "Ctrl+J".to_string(),
+                action: PaletteAction::ToggleConsole,
+            },
+            PaletteItem {
+                label: "View: Toggle Line Numbers".to_string(),
+                shortcut: String::new(),
+                action: PaletteAction::ToggleLineNumbers,
+            },
+            PaletteItem {
+                label: "View: Toggle Waveform".to_string(),
+                shortcut: String::new(),
+                action: PaletteAction::ToggleVisualizer,
+            },
+        ];
+
+        for (i, tab) in self.tabs.iter().enumerate() {
+            items.push(PaletteItem {
+                label: format!("Tab: Switch to {}", tab.name),
+                shortcut: String::new(),
+                action: PaletteAction::SwitchTab(i),
+            });
+        }
+
+        for (i, theme) in THEMES.iter().enumerate() {
+            let active_mark = if i == self.settings.theme_idx {
+                "active".to_string()
+            } else {
+                String::new()
+            };
+            items.push(PaletteItem {
+                label: format!("Theme: {}", theme.name),
+                shortcut: active_mark,
+                action: PaletteAction::SetTheme(i),
+            });
+        }
+
+        items
+    }
+
+    fn run_palette_action(&mut self, ctx: &egui::Context, action: PaletteAction) {
+        self.palette_open = false;
+        match action {
+            PaletteAction::Eval => self.evaluate(),
+            PaletteAction::Stop => self.stop(),
+            PaletteAction::NewTab => self.new_tab(),
+            PaletteAction::CloseTab => {
+                if self.tabs.len() > 1 {
+                    self.tabs.remove(self.active_tab);
+                    if self.active_tab >= self.tabs.len() {
+                        self.active_tab = self.tabs.len() - 1;
+                    }
+                }
+            }
+            PaletteAction::OpenFile => self.spawn_open_file_dialog(ctx),
+            PaletteAction::OpenFolder => self.spawn_open_folder_dialog(ctx),
+            PaletteAction::SaveFile => self.save_active_tab(ctx),
+            PaletteAction::OpenSettingsTab => self.open_settings_tab(),
+            PaletteAction::ToggleSidebar => self.sidebar_open = !self.sidebar_open,
+            PaletteAction::ToggleConsole => self.console_open = !self.console_open,
+            PaletteAction::ToggleLineNumbers => {
+                self.settings.show_line_numbers = !self.settings.show_line_numbers
+            }
+            PaletteAction::ToggleVisualizer => {
+                self.settings.show_visualizer = !self.settings.show_visualizer
+            }
+            PaletteAction::SwitchTab(i) => {
+                if i < self.tabs.len() {
+                    self.active_tab = i;
+                }
+            }
+            PaletteAction::OpenWorkspaceFile(path) => self.open_file_from_path(path),
+            PaletteAction::SetTheme(i) => {
+                if i < THEMES.len() {
+                    self.settings.theme_idx = i;
+                    apply_theme(ctx, &THEMES[i]);
+                    self.status_msg = format!("Theme: {}", THEMES[i].name);
+                    self.is_error = false;
+                }
+            }
+        }
+    }
+
+    fn evaluate(&mut self) {
+        let code_opt = match &self.tabs[self.active_tab].kind {
+            TabKind::Editor { code, .. } => Some(code.clone()),
+            TabKind::Settings => None,
+        };
+        let Some(code) = code_opt else {
+            return;
+        };
+        match evaluate_strudel(&code) {
+            Ok(prog) => {
+                if let Some(cps) = prog.cps {
+                    self.settings.cps = cps;
+                }
+                if let Ok(mut st) = self.audio.state.lock() {
+                    let base_dir = match &self.tabs[self.active_tab].kind {
+                        TabKind::Editor { path: Some(p), .. } => p.parent().map(Path::to_path_buf),
+                        _ => None,
+                    }
+                    .or_else(|| self.workspace_dir.clone());
+                    for raw_dir in &prog.sample_dirs {
+                        let p = Path::new(raw_dir);
+                        let resolved = if p.is_absolute() {
+                            p.to_path_buf()
+                        } else if let Some(ref b) = base_dir {
+                            b.join(p)
+                        } else {
+                            p.to_path_buf()
+                        };
+                        if resolved.is_dir() {
+                            audio::load_samples_into(&mut st.sample_bank, &resolved);
+                        }
+                    }
+                    st.pattern = prog.pattern;
+                    st.cps = self.settings.cps;
+                    st.master_gain = self.settings.master_gain;
+                    st.playing = true;
+                }
+                for line in prog.logs {
+                    self.push_console(false, line);
+                }
+                self.evaluated_code = Some(code);
+                self.status_msg = format!("Playing {}", self.tabs[self.active_tab].name);
+                self.is_error = false;
+            }
+            Err(e) => {
+                let err_text = e.to_string();
+                self.push_console(true, err_text.clone());
+                self.status_msg = single_line_preview(&err_text, 78);
+                self.is_error = true;
+            }
+        }
+    }
+
+    fn push_console(&mut self, is_error: bool, text: String) {
+        self.console_entries.push(ConsoleEntry { is_error, text });
+        if self.console_entries.len() > 100 {
+            let drop_n = self.console_entries.len() - 100;
+            self.console_entries.drain(0..drop_n);
+        }
+    }
+
+    fn stop(&mut self) {
+        if let Ok(mut st) = self.audio.state.lock() {
+            st.playing = false;
+        }
+        self.evaluated_code = None;
+        self.status_msg = "Stopped".to_string();
+        self.is_error = false;
+    }
+}
+
+impl eframe::App for StrudelApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.process_dialog_results();
+
+        // Global shortcuts
+        let eval_pressed = ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::Enter));
+        let stop_pressed = ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::Period));
+        let new_tab_pressed = ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::N));
+        let open_file_pressed =
+            ctx.input(|i| i.modifiers.ctrl && !i.modifiers.shift && i.key_pressed(egui::Key::O));
+        let open_folder_pressed =
+            ctx.input(|i| i.modifiers.ctrl && i.modifiers.shift && i.key_pressed(egui::Key::O));
+        let quick_open_pressed =
+            ctx.input(|i| i.modifiers.ctrl && !i.modifiers.shift && i.key_pressed(egui::Key::P));
+        let save_pressed = ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::S));
+        let sidebar_pressed = ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::B));
+        let console_pressed = ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::J));
+        let settings_pressed = ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::Comma));
+        let palette_pressed = ctx.input(|i| {
+            (i.modifiers.ctrl && i.modifiers.shift && i.key_pressed(egui::Key::P))
+                || (i.modifiers.ctrl && i.key_pressed(egui::Key::K))
+        });
+
+        if palette_pressed {
+            if self.palette_open && self.palette_mode == PaletteMode::Commands {
+                self.palette_open = false;
+            } else {
+                self.open_palette(PaletteMode::Commands);
+            }
+        }
+        if quick_open_pressed {
+            if self.palette_open && self.palette_mode == PaletteMode::QuickOpen {
+                self.palette_open = false;
+            } else {
+                self.open_palette(PaletteMode::QuickOpen);
+            }
+        }
+        if open_file_pressed {
+            self.spawn_open_file_dialog(ctx);
+        }
+        if open_folder_pressed {
+            self.spawn_open_folder_dialog(ctx);
+        }
+        if save_pressed {
+            self.save_active_tab(ctx);
+        }
+        if sidebar_pressed {
+            self.sidebar_open = !self.sidebar_open;
+        }
+        if console_pressed {
+            self.console_open = !self.console_open;
+        }
+        if settings_pressed {
+            self.open_settings_tab();
+        }
+        if eval_pressed && !self.palette_open {
+            self.evaluate();
+        }
+        if stop_pressed {
+            self.stop();
+        }
+        if new_tab_pressed {
+            self.new_tab();
+        }
+
+        let t = self.theme();
+
+        let (playing, current_cycle, active_spans, scope, backend_name) = {
+            let st = self.audio.state.lock().unwrap();
+            (
+                st.playing,
+                st.current_cycle,
+                st.active_spans.clone(),
+                st.scope_samples.clone(),
+                st.backend_name.clone(),
+            )
+        };
+
+        if playing {
+            ctx.request_repaint_after(std::time::Duration::from_millis(33));
+        }
+
+        handle_window_resize(ctx);
+
+        // Custom Title Bar (VS Code Dark Modern style, solid, extends to top of window)
+        egui::TopBottomPanel::top("title_bar")
+            .frame(
+                egui::Frame::none()
+                    .fill(t.bg_dark)
+                    .inner_margin(egui::Margin::symmetric(0.0, 0.0))
+                    .stroke(Stroke::new(1.0, t.border)),
+            )
+            .show(ctx, |ui| {
+                ui.set_height(35.0);
+                let title_rect = ui.max_rect();
+
+                // Drag & double-click maximize on the title bar area (excluding right-side window controls)
+                let controls_w = 132.0;
+                let drag_rect = egui::Rect::from_min_max(
+                    title_rect.left_top(),
+                    egui::pos2(
+                        (title_rect.right() - controls_w).max(title_rect.left()),
+                        title_rect.bottom(),
+                    ),
+                );
+                let drag_resp = ui.interact(
+                    drag_rect,
+                    ui.id().with("title_drag"),
+                    egui::Sense::click_and_drag(),
+                );
+                if drag_resp.drag_started_by(egui::PointerButton::Primary) {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+                }
+                if drag_resp.double_clicked() {
+                    let is_max = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!is_max));
+                }
+
+                // Centered search / command pill (VS Code style)
+                let pill_w = (title_rect.width() * 0.34).clamp(180.0, 360.0);
+                let pill_rect = egui::Rect::from_center_size(
+                    title_rect.center(),
+                    Vec2::new(pill_w, 22.0),
+                );
+                if title_rect.width() > 540.0 {
+                    let pill_resp = ui
+                        .interact(
+                            pill_rect,
+                            ui.id().with("title_search_pill"),
+                            egui::Sense::click(),
+                        )
+                        .on_hover_cursor(egui::CursorIcon::PointingHand);
+                    let pill_bg = if pill_resp.hovered() {
+                        t.bg_hover
+                    } else {
+                        t.bg_editor
+                    };
+                    ui.painter().rect(
+                        pill_rect,
+                        4.0,
+                        pill_bg,
+                        Stroke::new(1.0, t.border),
+                    );
+                    let pill_label = self
+                        .workspace_dir
+                        .as_ref()
+                        .and_then(|p| p.file_name())
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("tide");
+                    ui.painter().text(
+                        pill_rect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        format!("{}  (Ctrl+K)", pill_label),
+                        FontId::proportional(11.5),
+                        t.text_muted,
+                    );
+                    if pill_resp.clicked() {
+                        self.open_palette(PaletteMode::Commands);
+                    }
+                }
+
+                ui.horizontal_centered(|ui| {
+                    ui.add_space(12.0);
+                    ui.add(egui::Image::new(&self.logo_tex).fit_to_exact_size(Vec2::splat(15.0)));
+                    ui.add_space(8.0);
+
+                    // Minimal top menu items like VS Code
+                    let menu_btn = |ui: &mut egui::Ui, label: &str| {
+                        ui.add(
+                            egui::Button::new(RichText::new(label).size(12.0).color(t.text_muted))
+                                .frame(false),
+                        )
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    };
+                    if menu_btn(ui, "File").clicked() {
+                        self.spawn_open_file_dialog(ctx);
+                    }
+                    ui.add_space(4.0);
+                    if menu_btn(ui, "Folder").clicked() {
+                        self.spawn_open_folder_dialog(ctx);
+                    }
+                    ui.add_space(4.0);
+                    if menu_btn(ui, "Explorer").clicked() {
+                        self.sidebar_open = !self.sidebar_open;
+                    }
+                    ui.add_space(4.0);
+                    if menu_btn(ui, "Console").clicked() {
+                        self.console_open = !self.console_open;
+                    }
+                    ui.add_space(4.0);
+                    if menu_btn(ui, "Settings").clicked() {
+                        self.open_settings_tab();
+                    }
+
+                    // VS Code-style minimal window controls on the top right (painted vectors)
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 0.0;
+                        let is_max = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+
+                        for (kind, is_close, action) in [
+                            (0u8, true, WindowAction::Close),
+                            (1u8, false, WindowAction::Maximize),
+                            (2u8, false, WindowAction::Minimize),
+                        ] {
+                            let (rect, resp) = ui
+                                .allocate_exact_size(Vec2::new(44.0, 35.0), egui::Sense::click());
+                            let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                            if resp.hovered() {
+                                let bg = if is_close { t.accent_red } else { t.bg_hover };
+                                ui.painter().rect_filled(rect, 0.0, bg);
+                            }
+                            let fg = if resp.hovered() && is_close {
+                                Color32::WHITE
+                            } else if resp.hovered() {
+                                t.text_primary
+                            } else {
+                                t.text_muted
+                            };
+                            let c = rect.center();
+                            let stroke = Stroke::new(1.2, fg);
+                            match kind {
+                                0 => {
+                                    // Close X
+                                    ui.painter().line_segment(
+                                        [c + Vec2::new(-4.5, -4.5), c + Vec2::new(4.5, 4.5)],
+                                        stroke,
+                                    );
+                                    ui.painter().line_segment(
+                                        [c + Vec2::new(4.5, -4.5), c + Vec2::new(-4.5, 4.5)],
+                                        stroke,
+                                    );
+                                }
+                                1 => {
+                                    // Maximize / Restore square
+                                    let r = egui::Rect::from_center_size(c, Vec2::splat(9.0));
+                                    ui.painter().rect_stroke(r, 0.0, stroke);
+                                    if is_max {
+                                        let r2 = r.translate(Vec2::new(2.0, -2.0));
+                                        ui.painter().line_segment([r2.left_top(), r2.right_top()], stroke);
+                                        ui.painter().line_segment([r2.right_top(), r2.right_bottom()], stroke);
+                                    }
+                                }
+                                _ => {
+                                    // Minimize -
+                                    ui.painter().line_segment(
+                                        [c + Vec2::new(-4.5, 0.0), c + Vec2::new(4.5, 0.0)],
+                                        stroke,
+                                    );
+                                }
+                            }
+                            if resp.clicked() {
+                                match action {
+                                    WindowAction::Close => {
+                                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                                    }
+                                    WindowAction::Minimize => {
+                                        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+                                    }
+                                    WindowAction::Maximize => {
+                                        ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!is_max));
+                                    }
+                                }
+                            }
+                        }
+                    });
+                });
+            });
+
+        // Top Tab Bar (VS Code flat sharp tabs with top accent bar)
+        egui::TopBottomPanel::top("tab_bar")
+            .frame(
+                egui::Frame::none()
+                    .fill(t.bg_dark)
+                    .inner_margin(egui::Margin::symmetric(0.0, 0.0))
+                    .stroke(Stroke::new(1.0, t.border)),
+            )
+            .show(ctx, |ui| {
+                ui.set_height(36.0);
+                ui.horizontal_centered(|ui| {
+                    ui.spacing_mut().item_spacing.x = 0.0;
+                    let mut close_idx: Option<usize> = None;
+                    for (i, tab) in self.tabs.iter().enumerate() {
+                        let is_active = i == self.active_tab;
+                        let bg = if is_active { t.bg_editor } else { t.bg_dark };
+                        let fg = if is_active { t.text_primary } else { t.text_muted };
+
+                        let tab_resp = egui::Frame::none()
+                            .fill(bg)
+                            .stroke(Stroke::new(1.0, t.border))
+                            .inner_margin(egui::Margin::symmetric(14.0, 8.0))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    if ui
+                                        .add(
+                                            egui::Label::new(
+                                                RichText::new(&tab.name).size(12.5).color(fg),
+                                            )
+                                            .sense(egui::Sense::click()),
+                                        )
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                        .clicked()
+                                    {
+                                        self.active_tab = i;
+                                    }
+                                    if self.tabs.len() > 1 {
+                                        ui.add_space(6.0);
+                                        if ui
+                                            .add(
+                                                egui::Label::new(
+                                                    RichText::new("x").size(11.5).color(t.text_muted),
+                                                )
+                                                .sense(egui::Sense::click()),
+                                            )
+                                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                            .clicked()
+                                        {
+                                            close_idx = Some(i);
+                                        }
+                                    }
+                                });
+                            })
+                            .response;
+                        if is_active {
+                            let top_line = egui::Rect::from_min_max(
+                                tab_resp.rect.left_top(),
+                                egui::pos2(tab_resp.rect.right(), tab_resp.rect.top() + 2.0),
+                            );
+                            ui.painter().rect_filled(top_line, 0.0, t.accent_blue);
+                        }
+                    }
+
+                    if let Some(idx) = close_idx {
+                        self.tabs.remove(idx);
+                        if self.active_tab >= self.tabs.len() {
+                            self.active_tab = self.tabs.len() - 1;
+                        }
+                    }
+
+                    ui.add_space(8.0);
+                    if ui
+                        .add(
+                            egui::Button::new(RichText::new("+").size(15.0).color(t.text_muted))
+                                .frame(false),
+                        )
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .clicked()
+                    {
+                        self.new_tab();
+                    }
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.add_space(12.0);
+                        if playing {
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new("Stop").size(12.5).color(t.accent_red),
+                                    )
+                                    .frame(false),
+                                )
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .clicked()
+                            {
+                                self.stop();
+                            }
+                        } else {
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new("Run").size(12.5).color(t.accent_green),
+                                    )
+                                    .frame(false),
+                                )
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .clicked()
+                            {
+                                self.evaluate();
+                            }
+                        }
+                    });
+                });
+            });
+
+        // Bottom Status Bar (solid, single-line, never expands)
+        egui::TopBottomPanel::bottom("status_bar")
+            .frame(
+                egui::Frame::none()
+                    .fill(t.bg_dark)
+                    .inner_margin(egui::Margin::symmetric(14.0, 4.0))
+                    .stroke(Stroke::new(1.0, t.border)),
+            )
+            .show(ctx, |ui| {
+                ui.set_height(26.0);
+                ui.horizontal_centered(|ui| {
+                    let dot_color = if playing { t.accent_green } else { t.text_muted };
+                    let (dot_rect, _) =
+                        ui.allocate_exact_size(Vec2::splat(10.0), egui::Sense::hover());
+                    ui.painter().circle_filled(dot_rect.center(), 3.5, dot_color);
+                    ui.add_space(6.0);
+
+                    let err_count = self.console_entries.iter().filter(|e| e.is_error).count();
+                    let console_lbl = if err_count > 0 {
+                        format!("Console ({} err)", err_count)
+                    } else {
+                        "Console".to_string()
+                    };
+                    let console_color = if err_count > 0 {
+                        t.accent_red
+                    } else if self.console_open {
+                        t.accent_blue
+                    } else {
+                        t.text_muted
+                    };
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new(console_lbl).size(11.5).color(console_color),
+                            )
+                            .frame(false),
+                        )
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .clicked()
+                    {
+                        self.console_open = !self.console_open;
+                    }
+
+                    ui.add_space(10.0);
+                    let msg_color = if self.is_error {
+                        t.accent_red
+                    } else {
+                        t.text_muted
+                    };
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(&self.status_msg).size(11.5).color(msg_color),
+                        )
+                        .truncate(),
+                    );
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(RichText::new("Strudel").size(11.5).color(t.text_muted));
+                        ui.add_space(16.0);
+                        ui.label(RichText::new(t.name).size(11.5).color(t.text_muted));
+                        ui.add_space(16.0);
+                        let bpm = self.settings.cps * 240.0;
+                        ui.label(
+                            RichText::new(format!("CPS {:.2} ({:.0} BPM)", self.settings.cps, bpm))
+                                .size(11.5)
+                                .color(t.text_muted),
+                        );
+                        if playing {
+                            ui.add_space(16.0);
+                            ui.label(
+                                RichText::new(format!("cycle {:.1}", current_cycle))
+                                    .size(11.5)
+                                    .color(t.accent_blue),
+                            );
+                        }
+                    });
+                });
+            });
+
+        // Compact, capped-height Console Drawer (cannot grow big or cover everything)
+        if self.console_open {
+            egui::TopBottomPanel::bottom("console_panel")
+                .resizable(true)
+                .default_height(130.0)
+                .min_height(64.0)
+                .max_height(190.0)
+                .frame(
+                    egui::Frame::none()
+                        .fill(t.bg_dark)
+                        .inner_margin(egui::Margin::symmetric(14.0, 8.0))
+                        .stroke(Stroke::new(1.0, t.border)),
+                )
+                .show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("CONSOLE")
+                                .size(11.0)
+                                .strong()
+                                .color(t.text_muted),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new("x").size(12.0).color(t.text_muted),
+                                    )
+                                    .frame(false),
+                                )
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .clicked()
+                            {
+                                self.console_open = false;
+                            }
+                            ui.add_space(10.0);
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new("Clear").size(11.5).color(t.text_muted),
+                                    )
+                                    .frame(false),
+                                )
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .clicked()
+                            {
+                                self.console_entries.clear();
+                                self.is_error = false;
+                            }
+                        });
+                    });
+                    ui.add_space(6.0);
+                    egui::ScrollArea::vertical()
+                        .auto_shrink([false; 2])
+                        .stick_to_bottom(true)
+                        .show(ui, |ui| {
+                            if self.console_entries.is_empty() {
+                                ui.label(
+                                    RichText::new("No output")
+                                        .size(12.0)
+                                        .color(t.text_muted),
+                                );
+                            }
+                            for entry in &self.console_entries {
+                                let col = if entry.is_error {
+                                    t.accent_red
+                                } else {
+                                    t.text_primary
+                                };
+                                ui.label(
+                                    RichText::new(&entry.text)
+                                        .font(FontId::new(12.0, FontFamily::Monospace))
+                                        .color(col),
+                                );
+                                ui.add_space(2.0);
+                            }
+                        });
+                });
+        }
+
+        // Left Explorer Sidebar (no icon rail on far left, solid VS Code style, painted > / v chevrons)
+        if self.sidebar_open {
+            egui::SidePanel::left("file_sidebar")
+                .default_width(235.0)
+                .width_range(170.0..=340.0)
+                .frame(
+                    egui::Frame::none()
+                        .fill(t.bg_dark)
+                        .inner_margin(egui::Margin::symmetric(12.0, 12.0))
+                        .stroke(Stroke::new(1.0, t.border)),
+                )
+                .show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("EXPLORER")
+                                .size(11.0)
+                                .strong()
+                                .color(t.text_muted),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new("Open").size(11.5).color(t.text_muted),
+                                    )
+                                    .frame(false),
+                                )
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .clicked()
+                            {
+                                self.spawn_open_folder_dialog(ctx);
+                            }
+                            ui.add_space(8.0);
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new("+").size(14.5).color(t.text_muted),
+                                    )
+                                    .frame(false),
+                                )
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .clicked()
+                            {
+                                self.new_tab();
+                            }
+                        });
+                    });
+
+                    ui.add_space(10.0);
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        if section_header(
+                            ui,
+                            "OPEN EDITORS",
+                            self.open_editors_expanded,
+                            &t,
+                        ) {
+                            self.open_editors_expanded = !self.open_editors_expanded;
+                        }
+
+                        if self.open_editors_expanded {
+                            ui.add_space(4.0);
+                            let mut switch_to: Option<usize> = None;
+                            for (i, tab) in self.tabs.iter().enumerate() {
+                                if tab.is_settings() {
+                                    continue;
+                                }
+                                let is_active = i == self.active_tab;
+                                let row_bg = if is_active {
+                                    t.bg_hover
+                                } else {
+                                    Color32::TRANSPARENT
+                                };
+                                let fg = if is_active {
+                                    t.text_primary
+                                } else {
+                                    t.text_muted
+                                };
+                                let resp = egui::Frame::none()
+                                    .fill(row_bg)
+                                    .rounding(3.0)
+                                    .inner_margin(egui::Margin::symmetric(10.0, 5.0))
+                                    .show(ui, |ui| {
+                                        ui.set_width(ui.available_width());
+                                        ui.horizontal(|ui| {
+                                            ui.add_space(12.0);
+                                            if is_active && playing {
+                                                let (dot_r, _) = ui.allocate_exact_size(
+                                                    Vec2::splat(8.0),
+                                                    egui::Sense::hover(),
+                                                );
+                                                ui.painter().circle_filled(
+                                                    dot_r.center(),
+                                                    3.0,
+                                                    t.accent_green,
+                                                );
+                                                ui.add_space(4.0);
+                                            }
+                                            ui.label(
+                                                RichText::new(&tab.name).size(12.5).color(fg),
+                                            );
+                                        });
+                                    })
+                                    .response
+                                    .interact(egui::Sense::click())
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand);
+                                if resp.clicked() {
+                                    switch_to = Some(i);
+                                }
+                                ui.add_space(1.0);
+                            }
+                            if let Some(i) = switch_to {
+                                self.active_tab = i;
+                            }
+                        }
+
+                        ui.add_space(10.0);
+
+                        let folder_title = self
+                            .workspace_dir
+                            .as_ref()
+                            .and_then(|p| p.file_name())
+                            .and_then(|n| n.to_str())
+                            .map(|s| s.to_uppercase())
+                            .unwrap_or_else(|| "FOLDER".to_string());
+
+                        if section_header(ui, &folder_title, self.folder_expanded, &t) {
+                            self.folder_expanded = !self.folder_expanded;
+                        }
+
+                        if self.folder_expanded {
+                            ui.add_space(4.0);
+                            if self.workspace_dir.is_some() {
+                                if self.workspace_tree.is_empty() {
+                                    ui.label(
+                                        RichText::new("Empty folder")
+                                            .size(12.0)
+                                            .color(t.text_muted),
+                                    );
+                                } else {
+                                    let active_path = match &self.tabs[self.active_tab].kind {
+                                        TabKind::Editor { path, .. } => path.clone(),
+                                        TabKind::Settings => None,
+                                    };
+                                    let mut open_path: Option<PathBuf> = None;
+                                    render_workspace_tree(
+                                        ui,
+                                        &mut self.workspace_tree,
+                                        0,
+                                        &t,
+                                        active_path.as_deref(),
+                                        &mut open_path,
+                                    );
+                                    if let Some(p) = open_path {
+                                        self.open_file_from_path(p);
+                                    }
+                                }
+                            } else {
+                                egui::Frame::none()
+                                    .inner_margin(egui::Margin::symmetric(10.0, 4.0))
+                                    .show(ui, |ui| {
+                                        if ui
+                                            .add(
+                                                egui::Button::new(
+                                                    RichText::new("Open Folder...")
+                                                        .size(12.5)
+                                                        .color(t.accent_blue),
+                                                )
+                                                .frame(false),
+                                            )
+                                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                            .clicked()
+                                        {
+                                            self.spawn_open_folder_dialog(ctx);
+                                        }
+                                    });
+                            }
+                        }
+                    });
+                });
+        }
+
+        // Central Editor Area
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::none()
+                    .fill(t.bg_editor)
+                    .inner_margin(egui::Margin::symmetric(0.0, 0.0)),
+            )
+            .show(ctx, |ui| {
+                // Subtle breadcrumb bar
+                egui::Frame::none()
+                    .fill(t.bg_editor)
+                    .inner_margin(egui::Margin::symmetric(18.0, 9.0))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(format!("tide / {}", self.tabs[self.active_tab].name))
+                                    .size(12.0)
+                                    .color(t.text_muted),
+                            );
+
+                            if self.settings.show_visualizer && playing {
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        let (rect, _) = ui.allocate_exact_size(
+                                            Vec2::new(120.0, 16.0),
+                                            egui::Sense::hover(),
+                                        );
+                                        let painter = ui.painter_at(rect);
+                                        let mid_y = rect.center().y;
+                                        let step = rect.width() / scope.len().max(1) as f32;
+                                        let points: Vec<egui::Pos2> = scope
+                                            .iter()
+                                            .enumerate()
+                                            .map(|(i, &s)| {
+                                                egui::pos2(
+                                                    rect.left() + i as f32 * step,
+                                                    mid_y - s.clamp(-1.0, 1.0) * (rect.height() * 0.45),
+                                                )
+                                            })
+                                            .collect();
+                                        if points.len() > 1 {
+                                            painter.add(egui::Shape::line(
+                                                points,
+                                                Stroke::new(1.2, t.accent_blue),
+                                            ));
+                                        }
+                                    },
+                                );
+                            }
+                        });
+                    });
+
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false; 2])
+                    .show(ui, |ui| {
+                        let is_settings = self.tabs[self.active_tab].is_settings();
+                        if is_settings {
+                            egui::Frame::none()
+                                .inner_margin(egui::Margin::symmetric(32.0, 22.0))
+                                .show(ui, |ui| {
+                                    ui.set_max_width(540.0);
+                                    ui.label(
+                                        RichText::new("Settings")
+                                            .size(18.0)
+                                            .strong()
+                                            .color(t.text_primary),
+                                    );
+                                    ui.add_space(16.0);
+
+                                    ui.label(RichText::new("Audio").strong().color(t.text_primary));
+                                    ui.add_space(8.0);
+                                    ui.horizontal(|ui| {
+                                        ui.label(RichText::new("Master Gain").color(t.text_muted));
+                                        ui.add_space(8.0);
+                                        if ui
+                                            .add(egui::Slider::new(
+                                                &mut self.settings.master_gain,
+                                                0.0..=1.2,
+                                            ))
+                                            .changed()
+                                        {
+                                            if let Ok(mut st) = self.audio.state.lock() {
+                                                st.master_gain = self.settings.master_gain;
+                                            }
+                                        }
+                                    });
+                                    ui.add_space(4.0);
+                                    ui.horizontal(|ui| {
+                                        ui.label(RichText::new("Tempo (CPS)").color(t.text_muted));
+                                        ui.add_space(8.0);
+                                        if ui
+                                            .add(egui::Slider::new(
+                                                &mut self.settings.cps,
+                                                0.1..=2.0,
+                                            ))
+                                            .changed()
+                                        {
+                                            if let Ok(mut st) = self.audio.state.lock() {
+                                                st.cps = self.settings.cps;
+                                            }
+                                        }
+                                    });
+                                    ui.add_space(4.0);
+                                    ui.label(
+                                        RichText::new(format!("Backend: {}", backend_name))
+                                            .size(11.5)
+                                            .color(t.text_muted),
+                                    );
+
+                                    ui.add_space(16.0);
+                                    ui.separator();
+                                    ui.add_space(12.0);
+
+                                    ui.label(
+                                        RichText::new("Appearance")
+                                            .strong()
+                                            .color(t.text_primary),
+                                    );
+                                    ui.add_space(8.0);
+                                    ui.horizontal(|ui| {
+                                        ui.label(RichText::new("Theme").color(t.text_muted));
+                                        ui.add_space(8.0);
+                                        let mut selected = self.settings.theme_idx;
+                                        egui::ComboBox::from_id_salt("theme_picker")
+                                            .selected_text(THEMES[selected].name)
+                                            .show_ui(ui, |ui| {
+                                                for (i, theme) in THEMES.iter().enumerate() {
+                                                    ui.selectable_value(
+                                                        &mut selected,
+                                                        i,
+                                                        theme.name,
+                                                    );
+                                                }
+                                            });
+                                        if selected != self.settings.theme_idx {
+                                            self.settings.theme_idx = selected;
+                                            apply_theme(ctx, &THEMES[selected]);
+                                        }
+                                    });
+                                    ui.add_space(4.0);
+                                    ui.horizontal(|ui| {
+                                        ui.label(RichText::new("Font Size").color(t.text_muted));
+                                        ui.add_space(8.0);
+                                        ui.add(egui::Slider::new(
+                                            &mut self.settings.font_size,
+                                            11.0..=22.0,
+                                        ));
+                                    });
+                                    ui.add_space(4.0);
+                                    ui.checkbox(
+                                        &mut self.settings.show_line_numbers,
+                                        "Show line numbers",
+                                    );
+                                    ui.checkbox(
+                                        &mut self.settings.show_visualizer,
+                                        "Show waveform",
+                                    );
+
+                                    ui.add_space(16.0);
+                                    ui.separator();
+                                    ui.add_space(12.0);
+
+                                    ui.label(
+                                        RichText::new("Shortcuts").strong().color(t.text_primary),
+                                    );
+                                    ui.add_space(6.0);
+                                    for (key, desc) in [
+                                        ("Ctrl+Enter", "Evaluate & Play"),
+                                        ("Ctrl+.", "Stop Playback"),
+                                        ("Ctrl+O", "Open File"),
+                                        ("Ctrl+Shift+O", "Open Folder"),
+                                        ("Ctrl+P", "Quick Open"),
+                                        ("Ctrl+S", "Save File"),
+                                        ("Ctrl+N", "New Tab"),
+                                        ("Ctrl+,", "Open Settings"),
+                                        ("Ctrl+B", "Toggle Explorer"),
+                                        ("Ctrl+J", "Toggle Console"),
+                                        ("Ctrl+K / Ctrl+Shift+P", "Command Palette"),
+                                    ] {
+                                        ui.horizontal(|ui| {
+                                            ui.label(
+                                                RichText::new(format!("{:<24}", key))
+                                                    .font(FontId::new(12.0, FontFamily::Monospace))
+                                                    .color(t.accent_blue),
+                                            );
+                                            ui.label(
+                                                RichText::new(desc).size(12.0).color(t.text_muted),
+                                            );
+                                        });
+                                        ui.add_space(2.0);
+                                    }
+                                });
+                        } else {
+                            let font_size = self.settings.font_size;
+                            let code_lines = match &self.tabs[self.active_tab].kind {
+                                TabKind::Editor { code, .. } => code.lines().count().max(1),
+                                TabKind::Settings => 1,
+                            };
+                            egui::Frame::none()
+                                .inner_margin(egui::Margin::symmetric(14.0, 8.0))
+                                .show(ui, |ui| {
+                                    ui.horizontal_top(|ui| {
+                                        if self.settings.show_line_numbers {
+                                            let mut nums = String::new();
+                                            for i in 1..=code_lines {
+                                                nums.push_str(&format!("{:>3}\n", i));
+                                            }
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(nums)
+                                                        .font(FontId::new(
+                                                            font_size,
+                                                            FontFamily::Monospace,
+                                                        ))
+                                                        .color(t.text_muted),
+                                                )
+                                                .selectable(false),
+                                            );
+                                            ui.add_space(12.0);
+                                        }
+
+                                        let mut layouter =
+                                            |ui: &egui::Ui, string: &str, wrap_width: f32| {
+                                                let mut job =
+                                                    highlight_strudel(string, font_size, &t);
+                                                job.wrap.max_width = wrap_width;
+                                                ui.fonts(|f| f.layout_job(job))
+                                            };
+
+                                        if let TabKind::Editor { code, .. } =
+                                            &mut self.tabs[self.active_tab].kind
+                                        {
+                                            let avail = ui.available_size();
+                                            let output = egui::TextEdit::multiline(code)
+                                                .font(FontId::new(font_size, FontFamily::Monospace))
+                                                .frame(false)
+                                                .code_editor()
+                                                .desired_width(avail.x)
+                                                .min_size(avail)
+                                                .layouter(&mut layouter)
+                                                .show(ui);
+
+                                            if playing
+                                                && self.evaluated_code.as_deref()
+                                                    == Some(code.as_str())
+                                            {
+                                                let painter =
+                                                    ui.painter_at(output.text_clip_rect);
+                                                let offset = output.galley_pos.to_vec2();
+                                                for &(b_start, b_end) in &active_spans {
+                                                    if b_end <= code.len() && b_start < b_end {
+                                                        let c0 = code[..b_start].chars().count();
+                                                        let c1 = code[..b_end].chars().count();
+                                                        let r0 = output.galley.pos_from_cursor(
+                                                            &output.galley.from_ccursor(
+                                                                egui::text::CCursor::new(c0),
+                                                            ),
+                                                        );
+                                                        let r1 = output.galley.pos_from_cursor(
+                                                            &output.galley.from_ccursor(
+                                                                egui::text::CCursor::new(c1),
+                                                            ),
+                                                        );
+                                                        let box_rect = egui::Rect::from_min_max(
+                                                            r0.min + offset,
+                                                            r1.max + offset,
+                                                        )
+                                                        .expand2(Vec2::new(2.5, 1.0));
+                                                        painter.rect_stroke(
+                                                            box_rect,
+                                                            1.0,
+                                                            Stroke::new(1.2, Color32::WHITE),
+                                                        );
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    });
+                                });
+                        }
+                    });
+            });
+
+        // Command Palette (Zed style)
+        if self.palette_open {
+            if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                self.palette_open = false;
+            } else {
+                let items = self.build_palette_items();
+                let query = self.palette_query.trim().to_lowercase();
+                let filtered: Vec<&PaletteItem> = items
+                    .iter()
+                    .filter(|item| {
+                        query.is_empty() || item.label.to_lowercase().contains(&query)
+                    })
+                    .collect();
+
+                if self.palette_selected >= filtered.len() {
+                    self.palette_selected = filtered.len().saturating_sub(1);
+                }
+
+                if ctx.input(|i| i.key_pressed(egui::Key::ArrowDown)) && !filtered.is_empty() {
+                    self.palette_selected = (self.palette_selected + 1) % filtered.len();
+                }
+                if ctx.input(|i| i.key_pressed(egui::Key::ArrowUp)) && !filtered.is_empty() {
+                    self.palette_selected = if self.palette_selected == 0 {
+                        filtered.len() - 1
+                    } else {
+                        self.palette_selected - 1
+                    };
+                }
+
+                let mut trigger_action: Option<PaletteAction> = None;
+                if ctx.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    if let Some(item) = filtered.get(self.palette_selected) {
+                        trigger_action = Some(item.action.clone());
+                    }
+                }
+
+                egui::Window::new("command_palette")
+                    .title_bar(false)
+                    .collapsible(false)
+                    .resizable(false)
+                    .anchor(egui::Align2::CENTER_TOP, Vec2::new(0.0, 82.0))
+                    .fixed_size(Vec2::new(500.0, 340.0))
+                    .frame(
+                        egui::Frame::none()
+                            .fill(t.bg_dark)
+                            .stroke(Stroke::new(1.0, t.border))
+                            .inner_margin(egui::Margin::same(14.0))
+                            .rounding(6.0),
+                    )
+                    .show(ctx, |ui| {
+                        let hint = match self.palette_mode {
+                            PaletteMode::Commands => "Type a command or theme...",
+                            PaletteMode::QuickOpen => "Go to file or tab...",
+                        };
+                        let resp = ui.add_sized(
+                            Vec2::new(ui.available_width(), 30.0),
+                            egui::TextEdit::singleline(&mut self.palette_query)
+                                .hint_text(hint)
+                                .font(FontId::new(13.0, FontFamily::Monospace)),
+                        );
+                        if self.palette_focus_pending {
+                            resp.request_focus();
+                            self.palette_focus_pending = false;
+                        }
+                        if resp.changed() {
+                            self.palette_selected = 0;
+                        }
+
+                        ui.add_space(8.0);
+                        ui.separator();
+                        ui.add_space(6.0);
+
+                        egui::ScrollArea::vertical()
+                            .max_height(260.0)
+                            .show(ui, |ui| {
+                                if filtered.is_empty() {
+                                    ui.label(
+                                        RichText::new("No matching commands")
+                                            .size(12.0)
+                                            .color(t.text_muted),
+                                    );
+                                }
+                                for (idx, item) in filtered.iter().enumerate() {
+                                    let is_sel = idx == self.palette_selected;
+                                    let row_bg = if is_sel { t.bg_hover } else { Color32::TRANSPARENT };
+                                    let row_resp = egui::Frame::none()
+                                        .fill(row_bg)
+                                        .rounding(4.0)
+                                        .inner_margin(egui::Margin::symmetric(10.0, 7.0))
+                                        .show(ui, |ui| {
+                                            ui.horizontal(|ui| {
+                                                let lbl_color = if is_sel {
+                                                    t.text_primary
+                                                } else {
+                                                    t.text_muted
+                                                };
+                                                ui.label(
+                                                    RichText::new(&item.label)
+                                                        .size(12.5)
+                                                        .color(lbl_color),
+                                                );
+                                                if !item.shortcut.is_empty() {
+                                                    ui.with_layout(
+                                                        egui::Layout::right_to_left(
+                                                            egui::Align::Center,
+                                                        ),
+                                                        |ui| {
+                                                            ui.label(
+                                                                RichText::new(&item.shortcut)
+                                                                    .size(11.0)
+                                                                    .color(t.accent_blue),
+                                                            );
+                                                        },
+                                                    );
+                                                }
+                                            });
+                                        })
+                                        .response
+                                        .interact(egui::Sense::click())
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand);
+                                    if row_resp.hovered() {
+                                        self.palette_selected = idx;
+                                    }
+                                    if row_resp.clicked() {
+                                        trigger_action = Some(item.action.clone());
+                                    }
+                                    ui.add_space(2.0);
+                                }
+                            });
+                    });
+
+                if let Some(action) = trigger_action {
+                    self.run_palette_action(ctx, action);
+                }
+            }
+        }
+
+        // Crisp 1px outer window border for the borderless window
+        ctx.layer_painter(egui::LayerId::new(
+            egui::Order::Foreground,
+            egui::Id::new("window_border"),
+        ))
+        .rect_stroke(ctx.screen_rect(), 0.0, Stroke::new(1.0, t.border));
+    }
+}
+
+fn highlight_strudel(text: &str, font_size: f32, t: &Theme) -> egui::text::LayoutJob {
+    let mut job = egui::text::LayoutJob::default();
+    let font_id = FontId::new(font_size, FontFamily::Monospace);
+
+    let type_color = if t.is_dark {
+        Color32::from_rgb(78, 201, 176)
+    } else {
+        Color32::from_rgb(38, 127, 153)
+    };
+
+    let control_keywords = [
+        "function", "const", "let", "var", "return", "if", "else", "for", "while",
+        "export", "import", "from", "new", "typeof", "true", "false", "null", "undefined",
+        "type", "interface", "class", "extends", "implements",
+    ];
+    let type_keywords = [
+        "number", "string", "boolean", "void", "any", "unknown", "never", "object", "symbol",
+    ];
+    let strudel_keywords = [
+        "stack", "cat", "slowcat", "seq", "fastcat", "sequence", "arrange", "timeCat",
+        "s", "sound", "note", "n", "pure", "silence", "samples", "register", "slider",
+        "setcps", "setCps", "setcpm", "setCpm", "setbpm", "setBpm", "hush", "all",
+        "sine", "cosine", "saw", "tri", "triangle", "square", "rand", "irand", "perlin",
+        "choose", "wchoose", "run", "scan", "scale", "chord", "voicing",
+        "fast", "slow", "rev", "gain", "pan", "lpf", "hpf", "cutoff", "attack", "decay",
+        "release", "cpm", "cps", "fmap", "innerJoin", "outerJoin", "join", "restart",
+        "speed", "mask", "struct", "range", "rangex", "segment", "jux", "every",
+        "sometimes", "often", "rarely", "degradeBy", "superimpose", "layer", "off",
+    ];
+
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        // Line comment
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+            let start = i;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            job.append(
+                &text[start..i],
+                0.0,
+                egui::TextFormat {
+                    font_id: font_id.clone(),
+                    color: t.text_muted,
+                    italics: true,
+                    ..Default::default()
+                },
+            );
+            continue;
+        }
+
+        // Block comment
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            let start = i;
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            if i + 1 < bytes.len() {
+                i += 2;
+            }
+            job.append(
+                &text[start..i],
+                0.0,
+                egui::TextFormat {
+                    font_id: font_id.clone(),
+                    color: t.text_muted,
+                    italics: true,
+                    ..Default::default()
+                },
+            );
+            continue;
+        }
+
+        // String literal
+        if bytes[i] == b'"' || bytes[i] == b'\'' || bytes[i] == b'`' {
+            let quote = bytes[i];
+            let start = i;
+            i += 1;
+            while i < bytes.len() && bytes[i] != quote {
+                if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            if i < bytes.len() {
+                i += 1;
+            }
+            job.append(
+                &text[start..i],
+                0.0,
+                egui::TextFormat {
+                    font_id: font_id.clone(),
+                    color: t.accent_green,
+                    ..Default::default()
+                },
+            );
+            continue;
+        }
+
+        // Identifier / keyword / type hint
+        if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' || bytes[i] == b'$' {
+            let start = i;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'$') {
+                i += 1;
+            }
+            let word = &text[start..i];
+            let mut look = i;
+            while look < bytes.len() && bytes[look] == b' ' {
+                look += 1;
+            }
+            let is_call = look < bytes.len() && bytes[look] == b'(';
+            let is_method = start > 0 && bytes[start - 1] == b'.';
+            let is_pascal = word.chars().next().is_some_and(|c| c.is_ascii_uppercase());
+
+            let color = if control_keywords.contains(&word) {
+                t.accent_purple
+            } else if type_keywords.contains(&word) || is_pascal {
+                type_color
+            } else if strudel_keywords.contains(&word) || is_call || is_method {
+                t.accent_blue
+            } else {
+                t.text_primary
+            };
+            job.append(
+                word,
+                0.0,
+                egui::TextFormat {
+                    font_id: font_id.clone(),
+                    color,
+                    ..Default::default()
+                },
+            );
+            continue;
+        }
+
+        // Number
+        if bytes[i].is_ascii_digit() {
+            let start = i;
+            while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'.') {
+                i += 1;
+            }
+            job.append(
+                &text[start..i],
+                0.0,
+                egui::TextFormat {
+                    font_id: font_id.clone(),
+                    color: t.accent_orange,
+                    ..Default::default()
+                },
+            );
+            continue;
+        }
+
+        // Single char (UTF-8 safe)
+        let ch_len = text[i..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
+        job.append(
+            &text[i..i + ch_len],
+            0.0,
+            egui::TextFormat {
+                font_id: font_id.clone(),
+                color: t.text_primary,
+                ..Default::default()
+            },
+        );
+        i += ch_len;
+    }
+
+    job
+}
+
+#[derive(Clone, Copy)]
+enum WindowAction {
+    Close,
+    Minimize,
+    Maximize,
+}
+
+fn handle_window_resize(ctx: &egui::Context) {
+    let is_max = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+    if is_max {
+        return;
+    }
+
+    let screen = ctx.screen_rect();
+    let pointer_pos = ctx.input(|i| i.pointer.hover_pos());
+    let Some(pos) = pointer_pos else {
+        return;
+    };
+
+    let margin = 5.0;
+    let left = pos.x - screen.left() <= margin;
+    let right = screen.right() - pos.x <= margin;
+    let top = pos.y - screen.top() <= margin;
+    let bottom = screen.bottom() - pos.y <= margin;
+
+    let dir = match (left, right, top, bottom) {
+        (true, false, true, false) => Some(egui::ResizeDirection::NorthWest),
+        (false, true, true, false) => Some(egui::ResizeDirection::NorthEast),
+        (true, false, false, true) => Some(egui::ResizeDirection::SouthWest),
+        (false, true, false, true) => Some(egui::ResizeDirection::SouthEast),
+        (true, false, false, false) => Some(egui::ResizeDirection::West),
+        (false, true, false, false) => Some(egui::ResizeDirection::East),
+        (false, false, true, false) => Some(egui::ResizeDirection::North),
+        (false, false, false, true) => Some(egui::ResizeDirection::South),
+        _ => None,
+    };
+
+    if let Some(d) = dir {
+        let cursor = match d {
+            egui::ResizeDirection::North | egui::ResizeDirection::South => {
+                egui::CursorIcon::ResizeVertical
+            }
+            egui::ResizeDirection::East | egui::ResizeDirection::West => {
+                egui::CursorIcon::ResizeHorizontal
+            }
+            egui::ResizeDirection::NorthWest | egui::ResizeDirection::SouthEast => {
+                egui::CursorIcon::ResizeNwSe
+            }
+            egui::ResizeDirection::NorthEast | egui::ResizeDirection::SouthWest => {
+                egui::CursorIcon::ResizeNeSw
+            }
+        };
+        ctx.set_cursor_icon(cursor);
+        if ctx.input(|i| i.pointer.primary_pressed()) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::BeginResize(d));
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+fn is_kde_desktop() -> bool {
+    std::env::var("KDE_FULL_SESSION").is_ok()
+        || std::env::var("XDG_CURRENT_DESKTOP")
+            .map(|v| v.to_uppercase().contains("KDE"))
+            .unwrap_or(false)
+}
+
+#[cfg(target_os = "macos")]
+fn pick_file_dialog(_start_dir: Option<&Path>) -> Option<PathBuf> {
+    let out = Command::new("osascript")
+        .args(["-e", "POSIX path of (choose file with prompt \"Open Pattern File\")"])
+        .output()
+        .ok()?;
+    if out.status.success() {
+        let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if !s.is_empty() {
+            return Some(PathBuf::from(s));
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "windows")]
+fn pick_file_dialog(start_dir: Option<&Path>) -> Option<PathBuf> {
+    use std::os::windows::process::CommandExt;
+    let init = start_dir
+        .map(|d| d.to_string_lossy().replace('\'', "''"))
+        .unwrap_or_default();
+    let ps = format!(
+        "Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.OpenFileDialog; if ('{init}' -ne '') {{ $d.InitialDirectory = '{init}' }}; if ($d.ShowDialog() -eq 'OK') {{ $d.FileName }}"
+    );
+    let out = Command::new("powershell")
+        .args(["-NoProfile", "-Command", &ps])
+        .creation_flags(0x0800_0000)
+        .output()
+        .ok()?;
+    if out.status.success() {
+        let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if !s.is_empty() {
+            return Some(PathBuf::from(s));
+        }
+    }
+    None
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+fn pick_file_dialog(start_dir: Option<&Path>) -> Option<PathBuf> {
+    if is_kde_desktop() {
+        let dir_arg = start_dir
+            .map(|d| d.to_string_lossy().to_string())
+            .unwrap_or_else(|| ".".to_string());
+        if let Ok(out) = Command::new("kdialog")
+            .args(["--getopenfilename", &dir_arg])
+            .output()
+        {
+            if out.status.success() {
+                let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                if !s.is_empty() {
+                    return Some(PathBuf::from(s));
+                }
+            }
+            return None;
+        }
+    }
+    let mut cmd = Command::new("zenity");
+    cmd.args(["--file-selection", "--title=Open Pattern File"]);
+    if let Some(dir) = start_dir {
+        cmd.arg(format!("--filename={}/", dir.display()));
+    }
+    if let Ok(out) = cmd.output() {
+        if out.status.success() {
+            let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !s.is_empty() {
+                return Some(PathBuf::from(s));
+            }
+        }
+        return None;
+    }
+    let dir_arg = start_dir
+        .map(|d| d.to_string_lossy().to_string())
+        .unwrap_or_else(|| ".".to_string());
+    if let Ok(out) = Command::new("kdialog")
+        .args(["--getopenfilename", &dir_arg])
+        .output()
+    {
+        if out.status.success() {
+            let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !s.is_empty() {
+                return Some(PathBuf::from(s));
+            }
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "macos")]
+fn pick_folder_dialog(_start_dir: Option<&Path>) -> Option<PathBuf> {
+    let out = Command::new("osascript")
+        .args(["-e", "POSIX path of (choose folder with prompt \"Open Folder\")"])
+        .output()
+        .ok()?;
+    if out.status.success() {
+        let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if !s.is_empty() {
+            return Some(PathBuf::from(s));
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "windows")]
+fn pick_folder_dialog(start_dir: Option<&Path>) -> Option<PathBuf> {
+    use std::os::windows::process::CommandExt;
+    let init = start_dir
+        .map(|d| d.to_string_lossy().replace('\'', "''"))
+        .unwrap_or_default();
+    let ps = format!(
+        "Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.FolderBrowserDialog; if ('{init}' -ne '') {{ $d.SelectedPath = '{init}' }}; if ($d.ShowDialog() -eq 'OK') {{ $d.SelectedPath }}"
+    );
+    let out = Command::new("powershell")
+        .args(["-NoProfile", "-Command", &ps])
+        .creation_flags(0x0800_0000)
+        .output()
+        .ok()?;
+    if out.status.success() {
+        let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if !s.is_empty() {
+            return Some(PathBuf::from(s));
+        }
+    }
+    None
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+fn pick_folder_dialog(start_dir: Option<&Path>) -> Option<PathBuf> {
+    // Prefer kdialog for folder picking when available because it shows a dedicated directory tree.
+    let dir_arg = start_dir
+        .map(|d| d.to_string_lossy().to_string())
+        .unwrap_or_else(|| {
+            std::env::var("HOME").unwrap_or_else(|_| ".".to_string())
+        });
+    if let Ok(out) = Command::new("kdialog")
+        .args(["--getexistingdirectory", &dir_arg])
+        .output()
+    {
+        if out.status.success() {
+            let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !s.is_empty() {
+                return Some(PathBuf::from(s));
+            }
+        }
+        return None;
+    }
+    let mut cmd = Command::new("zenity");
+    cmd.args([
+        "--file-selection",
+        "--directory",
+        "--title=Open Folder",
+    ]);
+    if let Some(dir) = start_dir {
+        cmd.arg(format!("--filename={}/", dir.display()));
+    }
+    if let Ok(out) = cmd.output() {
+        if out.status.success() {
+            let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !s.is_empty() {
+                return Some(PathBuf::from(s));
+            }
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "macos")]
+fn save_file_dialog(_start_dir: Option<&Path>, default_name: &str) -> Option<PathBuf> {
+    let escaped = default_name.replace('"', "\\\"");
+    let script = format!("POSIX path of (choose file name with prompt \"Save Pattern File\" default name \"{escaped}\")");
+    let out = Command::new("osascript")
+        .args(["-e", &script])
+        .output()
+        .ok()?;
+    if out.status.success() {
+        let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if !s.is_empty() {
+            return Some(PathBuf::from(s));
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "windows")]
+fn save_file_dialog(start_dir: Option<&Path>, default_name: &str) -> Option<PathBuf> {
+    use std::os::windows::process::CommandExt;
+    let init = start_dir
+        .map(|d| d.to_string_lossy().replace('\'', "''"))
+        .unwrap_or_default();
+    let name = default_name.replace('\'', "''");
+    let ps = format!(
+        "Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.SaveFileDialog; $d.FileName = '{name}'; if ('{init}' -ne '') {{ $d.InitialDirectory = '{init}' }}; if ($d.ShowDialog() -eq 'OK') {{ $d.FileName }}"
+    );
+    let out = Command::new("powershell")
+        .args(["-NoProfile", "-Command", &ps])
+        .creation_flags(0x0800_0000)
+        .output()
+        .ok()?;
+    if out.status.success() {
+        let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if !s.is_empty() {
+            return Some(PathBuf::from(s));
+        }
+    }
+    None
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+fn save_file_dialog(start_dir: Option<&Path>, default_name: &str) -> Option<PathBuf> {
+    let target = match start_dir {
+        Some(dir) => dir.join(default_name),
+        None => PathBuf::from(default_name),
+    };
+    if is_kde_desktop() {
+        if let Ok(out) = Command::new("kdialog")
+            .args(["--getsavefilename", &target.to_string_lossy()])
+            .output()
+        {
+            if out.status.success() {
+                let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                if !s.is_empty() {
+                    return Some(PathBuf::from(s));
+                }
+            }
+            return None;
+        }
+    }
+    let mut cmd = Command::new("zenity");
+    cmd.args([
+        "--file-selection",
+        "--save",
+        "--confirm-overwrite",
+        "--title=Save Pattern File",
+    ]);
+    cmd.arg(format!("--filename={}", target.display()));
+    if let Ok(out) = cmd.output() {
+        if out.status.success() {
+            let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !s.is_empty() {
+                return Some(PathBuf::from(s));
+            }
+        }
+        return None;
+    }
+    if let Ok(out) = Command::new("kdialog")
+        .args(["--getsavefilename", &target.to_string_lossy()])
+        .output()
+    {
+        if out.status.success() {
+            let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !s.is_empty() {
+                return Some(PathBuf::from(s));
+            }
+        }
+    }
+    None
+}
+
+fn scan_workspace_tree(dir: &Path, depth: usize) -> Vec<WorkspaceNode> {
+    if depth > 4 {
+        return Vec::new();
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut dirs = Vec::new();
+    let mut files = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name.starts_with('.') || name == "target" || name == "node_modules" {
+            continue;
+        }
+        if path.is_dir() {
+            let children = scan_workspace_tree(&path, depth + 1);
+            dirs.push(WorkspaceNode {
+                name,
+                path,
+                is_dir: true,
+                expanded: false,
+                children,
+            });
+        } else {
+            files.push(WorkspaceNode {
+                name,
+                path,
+                is_dir: false,
+                expanded: false,
+                children: Vec::new(),
+            });
+        }
+    }
+    dirs.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    files.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    dirs.extend(files);
+    dirs
+}
+
+fn collect_tree_files(nodes: &[WorkspaceNode]) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for node in nodes {
+        if node.is_dir {
+            out.extend(collect_tree_files(&node.children));
+        } else {
+            out.push(node.path.clone());
+        }
+    }
+    out
+}
+
+fn paint_chevron(ui: &egui::Ui, rect: egui::Rect, expanded: bool, color: Color32) {
+    let c = rect.center();
+    let stroke = Stroke::new(1.4, color);
+    if expanded {
+        // Down chevron 'v'
+        ui.painter()
+            .line_segment([c + Vec2::new(-3.5, -1.5), c + Vec2::new(0.0, 2.0)], stroke);
+        ui.painter()
+            .line_segment([c + Vec2::new(0.0, 2.0), c + Vec2::new(3.5, -1.5)], stroke);
+    } else {
+        // Right chevron '>'
+        ui.painter()
+            .line_segment([c + Vec2::new(-1.5, -3.5), c + Vec2::new(2.0, 0.0)], stroke);
+        ui.painter()
+            .line_segment([c + Vec2::new(2.0, 0.0), c + Vec2::new(-1.5, 3.5)], stroke);
+    }
+}
+
+fn section_header(ui: &mut egui::Ui, title: &str, expanded: bool, t: &Theme) -> bool {
+    let resp = egui::Frame::none()
+        .fill(Color32::TRANSPARENT)
+        .inner_margin(egui::Margin::symmetric(2.0, 3.0))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                let (chev_rect, _) =
+                    ui.allocate_exact_size(Vec2::splat(12.0), egui::Sense::hover());
+                paint_chevron(ui, chev_rect, expanded, t.text_muted);
+                ui.add_space(4.0);
+                ui.label(RichText::new(title).size(11.0).strong().color(t.text_muted));
+            });
+        })
+        .response
+        .interact(egui::Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    resp.clicked()
+}
+
+fn single_line_preview(s: &str, max_chars: usize) -> String {
+    let line = s
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or(s)
+        .replace('\t', " ");
+    if line.chars().count() > max_chars {
+        let truncated: String = line.chars().take(max_chars).collect();
+        format!("{}...", truncated)
+    } else {
+        line
+    }
+}
+
+fn render_workspace_tree(
+    ui: &mut egui::Ui,
+    nodes: &mut [WorkspaceNode],
+    depth: usize,
+    t: &Theme,
+    active_path: Option<&Path>,
+    open_path: &mut Option<PathBuf>,
+) {
+    let indent = depth as f32 * 14.0;
+    for node in nodes.iter_mut() {
+        if node.is_dir {
+            let resp = egui::Frame::none()
+                .fill(Color32::TRANSPARENT)
+                .rounding(3.0)
+                .inner_margin(egui::Margin::symmetric(8.0, 4.0))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        if indent > 0.0 {
+                            ui.add_space(indent);
+                        }
+                        let (chev_rect, _) =
+                            ui.allocate_exact_size(Vec2::splat(12.0), egui::Sense::hover());
+                        paint_chevron(ui, chev_rect, node.expanded, t.text_muted);
+                        ui.add_space(5.0);
+                        ui.label(RichText::new(&node.name).size(12.5).color(t.text_primary));
+                    });
+                })
+                .response
+                .interact(egui::Sense::click())
+                .on_hover_cursor(egui::CursorIcon::PointingHand);
+            if resp.clicked() {
+                node.expanded = !node.expanded;
+            }
+            ui.add_space(1.0);
+            if node.expanded {
+                render_workspace_tree(
+                    ui,
+                    &mut node.children,
+                    depth + 1,
+                    t,
+                    active_path,
+                    open_path,
+                );
+            }
+        } else {
+            let is_open_active = active_path.is_some_and(|p| p == node.path);
+            let row_bg = if is_open_active {
+                t.bg_hover
+            } else {
+                Color32::TRANSPARENT
+            };
+            let fg = if is_open_active {
+                t.text_primary
+            } else {
+                t.text_muted
+            };
+            let resp = egui::Frame::none()
+                .fill(row_bg)
+                .rounding(3.0)
+                .inner_margin(egui::Margin::symmetric(8.0, 4.0))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        if indent > 0.0 {
+                            ui.add_space(indent);
+                        }
+                        ui.add_space(17.0);
+                        ui.label(RichText::new(&node.name).size(12.5).color(fg));
+                    });
+                })
+                .response
+                .interact(egui::Sense::click())
+                .on_hover_cursor(egui::CursorIcon::PointingHand);
+            if resp.clicked() {
+                *open_path = Some(node.path.clone());
+            }
+            ui.add_space(1.0);
+        }
+    }
+}
+
+fn main() -> eframe::Result<()> {
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_decorations(false)
+            .with_icon(std::sync::Arc::new(logo::window_icon()))
+            .with_inner_size([960.0, 620.0])
+            .with_min_inner_size([560.0, 360.0])
+            .with_title("tide"),
+        ..Default::default()
+    };
+
+    eframe::run_native(
+        "tide",
+        options,
+        Box::new(|cc| Ok(Box::new(StrudelApp::new(cc)))),
+    )
+}
